@@ -13,6 +13,7 @@ import { Effect, ManagedRuntime } from "effect";
 import {
 	type BashOperations,
 	createBashTool,
+	createBashToolDefinition,
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -99,7 +100,7 @@ function createCapturedLocalBash(
 	cwd: string,
 	environment: SandboxSourceEnvironment,
 ) {
-	return createBashTool(cwd, {
+	return createBashToolDefinition(cwd, {
 		shellPath: hostBash(environment),
 		spawnHook: (invocation) => ({
 			...invocation,
@@ -239,7 +240,7 @@ export default function (pi: ExtensionAPI) {
 					revalidatePermissions: commandPolicy.revalidatePermissions,
 				},
 			);
-			return createBashTool(localCwd, { operations }).execute(id, params, signal, onUpdate, ctx);
+			return createBashToolDefinition(localCwd, { operations }).execute(id, params, signal, onUpdate, ctx);
 		},
 	});
 
@@ -476,7 +477,7 @@ export default function (pi: ExtensionAPI) {
 }
 
 function toolError(message: string) {
-	return { content: [{ type: "text" as const, text: message }], isError: true };
+	return { content: [{ type: "text" as const, text: message }], details: undefined, isError: true };
 }
 
 function errorMessage(error: unknown): string {

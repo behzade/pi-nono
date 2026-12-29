@@ -1,4 +1,5 @@
 import { dirname, resolve, sep } from "node:path";
+import { isInside } from "./io-permissions.ts";
 import type { SandboxDenial } from "./sandbox-protocol.ts";
 
 const MAX_EXAMPLES = 3;

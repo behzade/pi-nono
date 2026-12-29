@@ -6,7 +6,7 @@ import {
 	Scope,
 	SynchronizedRef,
 } from "effect";
-import { ActiveAccessPolicy } from "./active-access-policy.ts";
+import { ActiveAccessPolicy, type AccessPolicyInput } from "./active-access-policy.ts";
 import { FIXED_NONO_PATH } from "./fixed-executables.ts";
 import { NonoClient } from "./nono-client.ts";
 import { NativeProcessSessions } from "./native-process-sessions.ts";
@@ -31,13 +31,8 @@ import type {
 	NativeFilePermission,
 	SandboxSourceEnvironment,
 } from "./sandbox-policy.ts";
-import type { SessionPolicyIdentity } from "./session-policy-store.ts";
 
-export interface SandboxSessionInput {
-	cwd: string;
-	machineConfig: NativeSandboxConfig;
-	trusted: boolean;
-	sessionIdentity?: SessionPolicyIdentity;
+export interface SandboxSessionInput extends AccessPolicyInput {
 	environment: SandboxSourceEnvironment;
 }
 
@@ -126,13 +121,7 @@ export function sandboxRuntimeLayer(
 			token: Symbol("initial"),
 		});
 		const acquireBackend = options.acquireBackend ?? nativeSandboxBackend;
-		const loadAccessPolicy = options.loadAccessPolicy ?? ((input: SandboxSessionInput) =>
-			ActiveAccessPolicy.load(
-				input.cwd,
-				input.machineConfig,
-				input.trusted,
-				input.sessionIdentity,
-			));
+		const loadAccessPolicy = options.loadAccessPolicy ?? ((input) => new ActiveAccessPolicy(input));
 
 		const replaceState = Effect.fn("SandboxRuntime.replaceState")(function* (
 			next: RuntimeState,
@@ -269,29 +258,7 @@ export function sandboxRuntimeLayer(
 		});
 
 		const captureAccess = SynchronizedRef.modifyEffect(state, captureAccessState);
-		const captureCommand = SynchronizedRef.modifyEffect(state, (current) => {
-			if (current.kind === "disabled") {
-				return Effect.succeed([
-					{ kind: "local", environment: current.environment } satisfies SandboxCommandPolicy,
-					current,
-				] as const);
-			}
-			if (current.kind !== "ready") return Effect.fail(stateError(current));
-			if (isFullAccess(current.access.effective.config)) {
-				return Effect.succeed([
-					{ kind: "local", environment: current.session.environment } satisfies SandboxCommandPolicy,
-					current,
-				] as const);
-			}
-			if (!current.backend) {
-				return Effect.fail(sandboxModeError("Nono sandbox is not ready"));
-			}
-			return captureReadyAccess(current).pipe(Effect.map(([captured, next]) => [{
-				...captured,
-				...current.backend,
-				kind: "sandboxed",
-			} satisfies SandboxCommandPolicy, next] as const));
-		});
+		const captureCommand = SynchronizedRef.modifyEffect(state, captureCommandState);
 
 		const service: SandboxRuntimeService = {
 			status: SynchronizedRef.get(state).pipe(Effect.map(runtimeStatus)),
@@ -323,6 +290,23 @@ export function sandboxRuntimeLayer(
 		}));
 		return service;
 	}));
+}
+
+function captureCommandState(
+	current: RuntimeState,
+): Effect.Effect<readonly [SandboxCommandPolicy, RuntimeState], SandboxModeError> {
+	if (current.kind === "disabled") {
+		return Effect.succeed([{ kind: "local", environment: current.environment }, current] as const);
+	}
+	if (current.kind !== "ready") return Effect.fail(stateError(current));
+	if (isFullAccess(current.access.effective.config)) {
+		return Effect.succeed([{ kind: "local", environment: current.session.environment }, current] as const);
+	}
+	const backend = current.backend;
+	if (!backend) return Effect.fail(sandboxModeError("Nono sandbox is not ready"));
+	return captureReadyAccess(current).pipe(Effect.map(([captured, next]) => [
+		{ ...captured, ...backend, kind: "sandboxed" }, next,
+	] as const));
 }
 
 function captureAccessState(

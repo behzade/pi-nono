@@ -3,7 +3,7 @@ import test from "node:test";
 import { Effect } from "effect";
 import type { SandboxExecRequest, SandboxExecResult } from "./sandbox-protocol.ts";
 import { DEFAULT_CONFIG } from "./sandbox-config.ts";
-import { NativeProcessSessions } from "./native-process-sessions.ts";
+import { NativeProcessSessions, type ProcessSessionSnapshot } from "./native-process-sessions.ts";
 import { ProcessCompletionQueue } from "./process-sessions.ts";
 
 class FakeProcessClient {
@@ -76,53 +76,27 @@ test("detached processes preserve incremental output and interaction", async () 
 	}
 });
 
-test("detached completion sends a notification", async () => {
-	const client = new FakeProcessClient();
-	let notify!: (value: unknown) => void;
-	const notification = new Promise((resolve) => { notify = resolve; });
-	const manager = new NativeProcessSessions(client, process.env, notify);
-	try {
+for (const [exitCode, state] of [[0, "completed"], [7, "exited"]] as const) {
+	test(`inspecting a running process preserves its ${state} notification`, async (t) => {
+		const client = new FakeProcessClient();
+		const { promise, resolve } = Promise.withResolvers<ProcessSessionSnapshot>();
+		const manager = new NativeProcessSessions(client, process.env, resolve);
+		t.after(() => manager.shutdown());
+
 		const id = await manager.start(startOptions());
 		manager.detach(id);
-		client.emit("later\n");
-		client.finish(7);
-		assert.deepEqual(await notification, { id, state: "exited", output: "later\n", exitCode: 7 });
-	} finally {
-		await manager.shutdown();
-	}
-});
-
-test("process control returns current state without waiting", async () => {
-	const client = new FakeProcessClient();
-	const manager = new NativeProcessSessions(client, process.env);
-	try {
-		const id = await manager.start(startOptions());
 		assert.deepEqual(await manager.continue(id, {}), { id, state: "running", output: "" });
 		client.emit("still running\n");
 		assert.deepEqual(await manager.continue(id, {}), { id, state: "running", output: "still running\n" });
-		client.finish();
-		assert.deepEqual(await manager.continue(id, {}), { id, state: "completed", output: "", exitCode: 0 });
-	} finally {
-		await manager.shutdown();
-	}
-});
 
-test("inspecting a detached process does not suppress its completion notification", async () => {
-	const client = new FakeProcessClient();
-	let notify!: (value: unknown) => void;
-	const notification = new Promise((resolve) => { notify = resolve; });
-	const manager = new NativeProcessSessions(client, process.env, notify);
-	try {
-		const id = await manager.start(startOptions());
-		manager.detach(id);
-		assert.deepEqual(await manager.continue(id, {}), { id, state: "running", output: "" });
 		client.emit("final\n");
-		client.finish();
-		assert.deepEqual(await notification, { id, state: "completed", output: "final\n", exitCode: 0 });
-	} finally {
-		await manager.shutdown();
-	}
-});
+		client.finish(exitCode);
+		const expected = { id, state, exitCode, output: "final\n" };
+		assert.deepEqual(await promise, expected);
+		assert.deepEqual(await manager.continue(id, {}), expected);
+		assert.equal((await manager.continue(id, {})).output, "");
+	});
+}
 
 test("reading a settled process acknowledges its queued result but retains the UI status", async () => {
 	const client = new FakeProcessClient();
@@ -130,8 +104,7 @@ test("reading a settled process acknowledges its queued result but retains the U
 	const queue = new ProcessCompletionQueue({
 		sendMessage: (message) => { messages.push(message.customType); },
 	}, () => false);
-	let notify!: () => void;
-	const settled = new Promise<void>((resolve) => { notify = resolve; });
+	const { promise: settled, resolve: notify } = Promise.withResolvers<void>();
 	const manager = new NativeProcessSessions(client, process.env, (snapshot) => {
 		queue.settle(snapshot);
 		notify();

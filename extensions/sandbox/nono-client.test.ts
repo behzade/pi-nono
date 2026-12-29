@@ -46,7 +46,7 @@ test("one-shot commands close stdin; interactive jobs keep a writable pipe", () 
 });
 
 test("profile maps exact filesystem scopes and blocks network by default", () => {
-	const profile = buildNonoProfile(request({ mode: "blocked" })) as {
+	const profile = buildNonoProfile(request({ mode: "blocked" }), "linux") as {
 		filesystem: Record<string, string[]>;
 		network: { block: boolean; allow_domain: string[] };
 	};

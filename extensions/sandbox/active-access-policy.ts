@@ -14,36 +14,30 @@ import {
 	type SessionPolicyIdentity,
 } from "./session-policy-store.ts";
 
+export type AccessPolicyInput = Pick<ActiveAccessPolicy, "cwd" | "machineConfig" | "trusted" | "sessionIdentity">;
+
 /** Active project, Pi-session, and combined policy state for one workspace. */
 export class ActiveAccessPolicy {
-	private constructor(
-		readonly cwd: string,
-		readonly machineConfig: NativeSandboxConfig,
-		readonly trusted: boolean,
-		readonly sessionIdentity: SessionPolicyIdentity | undefined,
-		public project: ActiveProjectPolicy,
-		public session: ActiveProjectPolicy,
-		public effective: ActiveProjectPolicy,
-	) {}
+	readonly cwd: string;
+	readonly machineConfig: NativeSandboxConfig;
+	readonly trusted: boolean;
+	readonly sessionIdentity?: SessionPolicyIdentity;
+	project: ActiveProjectPolicy;
+	session: ActiveProjectPolicy;
+	effective: ActiveProjectPolicy;
 
-	static load(
-		cwd: string,
-		machineConfig: NativeSandboxConfig,
-		trusted: boolean,
-		sessionIdentity?: SessionPolicyIdentity,
-	): ActiveAccessPolicy {
+	constructor({ cwd, machineConfig, trusted, sessionIdentity }: AccessPolicyInput) {
+		this.cwd = cwd;
+		this.machineConfig = machineConfig;
+		this.trusted = trusted;
+		this.sessionIdentity = sessionIdentity;
+
 		const empty = () => activateProjectPolicy(EMPTY_PROJECT_POLICY, cwd, machineConfig);
-		const project = trusted ? loadProjectPolicy(cwd, machineConfig) : empty();
-		const session = trusted && sessionIdentity
+		this.project = trusted ? loadProjectPolicy(cwd, machineConfig) : empty();
+		this.session = trusted && sessionIdentity
 			? loadSessionPolicy(sessionIdentity, machineConfig)
 			: empty();
-		const effective = activateSessionPolicy(
-			mergeAccessPolicies(project.policy, session.policy),
-			cwd,
-			machineConfig,
-		);
-		effective.inactive.push(...project.inactive, ...session.inactive);
-		return new ActiveAccessPolicy(cwd, machineConfig, trusted, sessionIdentity, project, session, effective);
+		this.effective = this.#combinedPolicy();
 	}
 
 	synchronize(): ActiveProjectPolicy {
@@ -58,13 +52,18 @@ export class ActiveAccessPolicy {
 	replace(project: ActiveProjectPolicy, session: ActiveProjectPolicy): ActiveProjectPolicy {
 		this.project = project;
 		this.session = session;
-		this.effective = activateSessionPolicy(
-			mergeAccessPolicies(project.policy, session.policy),
+		this.effective = this.#combinedPolicy();
+		return this.effective;
+	}
+
+	#combinedPolicy(): ActiveProjectPolicy {
+		const effective = activateSessionPolicy(
+			mergeAccessPolicies(this.project.policy, this.session.policy),
 			this.cwd,
 			this.machineConfig,
 		);
-		this.effective.inactive.push(...project.inactive, ...session.inactive);
-		return this.effective;
+		effective.inactive.push(...this.project.inactive, ...this.session.inactive);
+		return effective;
 	}
 
 	revalidate(policy: ActiveProjectPolicy = this.effective): ActiveProjectPolicy {

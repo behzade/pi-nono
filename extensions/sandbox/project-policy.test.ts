@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -221,7 +221,7 @@ test("request paths become portable while external absolutes remain session-only
 	assert(active.policy.rights.some(
 		(right) => right.kind === "filesystem" && right.path === ".git"));
 
-	const external = "/etc";
+	const external = realpathSync("/etc");
 	const session = addSessionAccess(basePolicy(), [{
 		kind: "filesystem", access: "write", path: external, scope: "tree",
 	}], cwd, machine);
@@ -250,7 +250,7 @@ test("access modes avoid redundant or ineffective grants", () => {
 		filesystem: { mode: "full" },
 		network: { mode: "full" },
 	});
-	const external = "/etc";
+	const external = realpathSync("/etc");
 	const unrestricted = addSessionAccess(basePolicy(), [
 		{ kind: "filesystem", access: "write", path: external, scope: "tree" },
 		{ kind: "network_host", host: "example.com" },

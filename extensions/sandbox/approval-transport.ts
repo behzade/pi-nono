@@ -62,7 +62,7 @@ export function unregisterApprovalSession(ctx: ApprovalContext): void {
 export const requestUserApproval: (
 	ctx: ApprovalContext,
 	request: UserApprovalRequest,
-) => Effect.Effect<UserApprovalResult> = Effect.fn("Sandbox.requestUserApproval")(
+) => Effect.Effect<UserApprovalResult, unknown> = Effect.fn("Sandbox.requestUserApproval")(
 	function* (ctx: ApprovalContext, request: UserApprovalRequest) {
 		if (ctx.hasUI) return yield* requestLocalApproval(ctx.ui, request);
 
@@ -104,7 +104,7 @@ function findInteractiveAncestor(ctx: ApprovalContext): ApprovalSession | undefi
 const requestLocalApproval: (
 	ui: Pick<ExtensionContext["ui"], "select" | "input">,
 	request: UserApprovalRequest,
-) => Effect.Effect<UserApprovalResult> = Effect.fn("Sandbox.requestLocalApproval")(
+) => Effect.Effect<UserApprovalResult, unknown> = Effect.fn("Sandbox.requestLocalApproval")(
 	function* (ui, request) {
 		const labels = request.choices.map((choice) => choice.label);
 		const selection = yield* Effect.tryPromise({
