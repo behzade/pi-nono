@@ -31,6 +31,25 @@ test("scans only static directories and skips symlinked subtrees", (t) => {
 	assert.throws(() => scan(`${root}/sub/../**/.env`), /Invalid deny glob/);
 });
 
+test("masks non-searchable children but still fails closed at the scan root", {
+	skip: process.getuid?.() === 0,
+}, (t) => {
+	const root = workspace(t);
+	const locked = join(root, "locked");
+	mkdirSync(locked, { mode: 0 });
+	try {
+		const scan = (directory: string) => concreteLinuxDenies([
+			{ access: "write", pattern: join(directory, "**/.git"), scope: "glob" },
+		]);
+		assert.deepEqual(scan(root), [{ path: locked, access: "read_write", directory: true }]);
+		assert.throws(() => scan(locked), { code: "EACCES" });
+		fs.chmodSync(locked, 0o100);
+		assert.throws(() => scan(root), { code: "EACCES" });
+	} finally {
+		fs.chmodSync(locked, 0o700);
+	}
+});
+
 for (const stage of ["opened root", "listed child"]) {
 	test(`replacing the ${stage} with a symlink cannot redirect a deny scan`, (t) => {
 		const base = workspace(t);

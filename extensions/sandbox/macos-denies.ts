@@ -1,5 +1,5 @@
 import { isAbsolute, join } from "node:path";
-import { MAX_GLOB_MATCHES, resolveDenyLink, scanDenyGlobs } from "./deny-scan.ts";
+import { type LinkScanCache, MAX_GLOB_MATCHES, resolveDenyLink, scanDenyGlobs } from "./deny-scan.ts";
 import { assertNonoPath, globRegex, globRoot, globSource, regexLiteral } from "./filesystem-pattern.ts";
 import { canonicalize } from "./io-permissions.ts";
 import type { SandboxFilesystemDeny } from "./sandbox-protocol.ts";
@@ -45,7 +45,7 @@ function scanMatcher(glob: MacGlob) {
  * nono's filesystem.deny blocks both operations and only understands * and **.
  * Use deny-only Seatbelt rules for write restrictions and single-character globs.
  */
-export function macosDenies(denies: readonly SandboxFilesystemDeny[]) {
+export function macosDenies(denies: readonly SandboxFilesystemDeny[], cache?: LinkScanCache) {
 	const deny = new Set<string>();
 	const rules = new Set<string>();
 	const globs: MacGlob[] = [];
@@ -76,7 +76,10 @@ export function macosDenies(denies: readonly SandboxFilesystemDeny[]) {
 	scanDenyGlobs(globs, (glob, path, source, link) => {
 		if (!link) return;
 		denyAccess(rules, glob.access, subpath(resolveDenyLink(path, source)));
-	}, { matcher: scanMatcher, linksOnly: !globs.some((glob) => glob.suffix.includes("?")) });
+	}, {
+		matcher: scanMatcher, linksOnly: !globs.some((glob) => glob.suffix.includes("?")), cache,
+		onInaccessible: (path) => denyAccess(rules, "read_write", subpath(path)),
+	});
 
 	for (const { access, roots, suffix, pattern, exceptions, approvedGitRoots } of globs) {
 		for (const git of approvedGitRoots ?? []) {

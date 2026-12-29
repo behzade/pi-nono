@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, isAbsolute, join } from "node:path";
-import { mergeDenyAccess, resolveDenyLink, scanDenyGlobs } from "./deny-scan.ts";
+import { type LinkScanCache, mergeDenyAccess, resolveDenyLink, scanDenyGlobs } from "./deny-scan.ts";
 import { assertNonoPath, containsGlob, expandDenyGlob } from "./filesystem-pattern.ts";
 import type {
 	SandboxExecRequest,
@@ -197,21 +197,50 @@ function permissionRight(permission: NativeFilePermission): SandboxFilesystemRig
 	};
 }
 
-/** A file tool can address the target of a denied symlink by its other name.
- * Check once per tool call, never once for every stored grant. */
+const linkCaches = new WeakMap<NativeSandboxConfig, LinkScanCache>();
+
+function linkedTargets(config: NativeSandboxConfig, cwd: string, access: "read" | "write") {
+	const targets = new Map<string, SandboxFilesystemDeny["access"]>();
+	const cache = linkCaches.get(config) ?? {};
+	linkCaches.set(config, cache);
+	const rules = denyRules(config, canonicalize(cwd)).filter((rule) =>
+		access === "write" || rule.access !== "write");
+	scanDenyGlobs(rules, (rule, path, source) => {
+		const target = resolveDenyLink(path, source);
+		targets.set(target, mergeDenyAccess(targets.get(target), rule.access));
+	}, {
+		linksOnly: true, cache,
+		onInaccessible: (path) => targets.set(path, "read_write"),
+	});
+	return targets;
+}
+
+export type LinkedDenyCheck = (actual: string, access: "read" | "write") => boolean;
+
+/** Share one lazy snapshot within a single synchronous policy decision.
+ * A read alone does not need to resolve write-only denies. */
+export function linkedDenyCheck(config: NativeSandboxConfig, cwd: string): LinkedDenyCheck {
+	let targets: ReturnType<typeof linkedTargets> | undefined;
+	let includesWrites = false;
+	return (actual, access) => {
+		if (!targets || (access === "write" && !includesWrites)) {
+			targets = linkedTargets(config, cwd, access);
+			includesWrites = access === "write";
+		}
+		for (const [root, denied] of targets) {
+			if ((access === "write" || denied !== "write") && isInside(root, actual)) return true;
+		}
+		return false;
+	};
+}
+
 export function isLinkedDenyTarget(
 	actual: string,
 	access: "read" | "write",
 	config: NativeSandboxConfig,
 	cwd: string,
 ): boolean {
-	const rules = denyRules(config, canonicalize(cwd))
-		.filter((rule) => access === "write" || rule.access !== "write");
-	let denied = false;
-	scanDenyGlobs(rules, (_, path, source) => {
-		if (isInside(resolveDenyLink(path, source), actual)) denied = true;
-	}, { linksOnly: true });
-	return denied;
+	return linkedDenyCheck(config, cwd)(actual, access);
 }
 
 export function denyRules(

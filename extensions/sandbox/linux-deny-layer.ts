@@ -122,7 +122,9 @@ export function concreteLinuxDenies(denies: readonly SandboxFilesystemDeny[]): C
 	for (const deny of denies) {
 		if (deny.scope !== "glob") add(deny.access, deny.pattern);
 	}
-	scanDenyGlobs(denies, (deny, path, source) => add(deny.access, path, source));
+	scanDenyGlobs(denies, (deny, path, source) => add(deny.access, path, source), {
+		onInaccessible: (path, source) => add("read_write", path, source),
+	});
 	return removeRedundantDenies([...merged.values()]);
 }
 

@@ -16,6 +16,7 @@ import { isIPv6 } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { readProxyDenials } from "./denial-summary.ts";
+import type { LinkScanCache } from "./deny-scan.ts";
 import { assertNonoPath } from "./filesystem-pattern.ts";
 import { isInside, isMissingPath, normalizeAllowedHost, SYSTEM_KEYCHAIN } from "./io-permissions.ts";
 import { matchesPathRule } from "./io-policy.ts";
@@ -60,6 +61,7 @@ export class NonoClient {
 	readonly #path: string;
 	readonly #bwrapPath: string;
 	readonly #pending = new Map<string, PendingProcess>();
+	readonly #linkCache: LinkScanCache = {};
 	#closed = false;
 
 	private constructor(path: string, bwrapPath: string) {
@@ -100,7 +102,7 @@ export class NonoClient {
 		let child: ChildProcess;
 		let proxyLog: string | undefined;
 		try {
-			const launch = prepareNonoLaunch(request, profileDirectory);
+			const launch = prepareNonoLaunch(request, profileDirectory, this.#linkCache);
 			proxyLog = launch.proxyLog;
 			prepareMissingRights([...request.policy.base_rights, ...request.policy.grants]);
 			const { program, args } = process.platform === "linux"
@@ -209,7 +211,7 @@ export class NonoClient {
 	}
 }
 
-function prepareNonoLaunch(request: SandboxExecRequest, directory: string) {
+function prepareNonoLaunch(request: SandboxExecRequest, directory: string, linkCache: LinkScanCache) {
 	const linux = process.platform === "linux";
 	const { command, environment: source } = linux
 		? prepareLinuxNonoLaunch(request.command, request.env)
@@ -233,7 +235,7 @@ function prepareNonoLaunch(request: SandboxExecRequest, directory: string) {
 	return {
 		environment,
 		profile: {
-			...buildNonoProfile(request),
+			...buildNonoProfile(request, process.platform, linkCache),
 			...(supervisorOnly.length ? { environment: { deny_vars: supervisorOnly } } : {}),
 		},
 		proxyLog: audit ? join(directory, linux ? "nono-home" : "", "proxy.log") : undefined,
@@ -277,6 +279,7 @@ function nonoEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 export function buildNonoProfile(
 	request: SandboxExecRequest,
 	platform: NodeJS.Platform = process.platform,
+	linkCache?: LinkScanCache,
 ) {
 	const rights = expandRootRights([...request.policy.base_rights, ...request.policy.grants], platform);
 	for (const { path, scope } of rights) assertNonoPath(path, scope);
@@ -298,7 +301,7 @@ export function buildNonoProfile(
 		? rights.filter((right) => right.access === "write").map((right) => right.path)
 		: trustFiles;
 	const { deny, rules } = platform === "darwin"
-		? macosDenies(request.policy.denies)
+		? macosDenies(request.policy.denies, linkCache)
 		: { deny: [], rules: [] };
 	const filesystem = {
 		allow: rightPaths(rights, "write", "tree"),

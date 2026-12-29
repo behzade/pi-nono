@@ -1,13 +1,76 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
+import fs, { chmodSync, mkdirSync, mkdtempSync, symlinkSync, unlinkSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { buildSandboxExecRequest, isLinkedDenyTarget } from "./sandbox-policy.ts";
 import { DEFAULT_CONFIG } from "./sandbox-config.ts";
 import { canonicalize } from "./io-permissions.ts";
 
 const sourceEnvironment = Object.freeze({ ...process.env });
+
+test("repeat file checks list only changed directories and recheck link targets", async (t) => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-links-"));
+	const external = mkdtempSync(join(tmpdir(), "pi-link-target-"));
+	for (const name of ["one", "two", "one/child"]) mkdirSync(join(cwd, name));
+	const link = join(cwd, "one/child/.env");
+	const alias = join(external, "alias");
+	const target = join(external, "first");
+	const optional = join(external, "optional");
+	const config = { filesystem: { denyRead: ["**/.env", join(optional, "**/private")] } };
+	mkdirSync(target);
+	mkdirSync(optional);
+	// Let the directories age past the same-tick guard before measuring reuse.
+	if (fs.statSync(optional, { bigint: true }).ctimeNs % 1_000_000n === 0n) await setTimeout(2_050);
+	else if (process.platform === "linux") await setTimeout(60);
+	const denied = () => isLinkedDenyTarget(target, "read", config, cwd);
+	const mock = t.mock.method(fs, "readdirSync");
+	syncBuiltinESMExports();
+	try {
+		assert.equal(denied(), false);
+		const cold = mock.mock.callCount();
+		assert(cold >= 4);
+		assert.equal(denied(), false);
+		assert.equal(mock.mock.callCount(), cold);
+		symlinkSync(target, alias);
+		symlinkSync(alias, link);
+		assert.equal(denied(), true);
+		assert.equal(mock.mock.callCount(), cold + 1);
+		fs.rmdirSync(optional);
+		unlinkSync(alias);
+		symlinkSync(cwd, alias);
+		assert.equal(denied(), false);
+		unlinkSync(link);
+		symlinkSync(target, join(cwd, "two/.git"));
+		assert.equal(isLinkedDenyTarget(target, "write", config, cwd), true);
+		assert.equal(denied(), false);
+		fs.renameSync(join(cwd, "two"), join(external, "old"));
+		symlinkSync(external, join(cwd, "two"));
+		symlinkSync(target, join(external, ".env"));
+		assert.equal(denied(), false);
+	} finally {
+		mock.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+test("a missing target directory or inaccessible subtree does not block unrelated reads", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-links-"));
+	const locked = join(cwd, "locked");
+	mkdirSync(locked);
+	symlinkSync("absent/local/.env-data", join(cwd, ".env"));
+	chmodSync(locked, 0);
+	try {
+		const denied = (name: string) => isLinkedDenyTarget(join(cwd, name), "read", DEFAULT_CONFIG, cwd);
+		assert.equal(denied("README"), false);
+		assert.equal(denied("absent/local/.env-data"), true);
+		if (process.getuid?.() !== 0) assert.equal(denied("locked/child"), true);
+	} finally {
+		chmodSync(locked, 0o700);
+	}
+});
 
 test("direct file tools respect a linked Git directory and machine-denied link targets", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "pi-deny-link-"));
