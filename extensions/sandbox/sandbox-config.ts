@@ -58,6 +58,32 @@ export interface NativeSandboxConfig {
 const nonoState = NONO_STATE_DIRS.map((path) => "~/" + path);
 const workspaceSecrets = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key"];
 
+// Required home paths from `nono profile groups`. Pi must enforce them
+// directly, and Linux runs nono with a separate supervisor HOME.
+const nonoHomeDenies = [
+	"~/.ssh", "~/.gnupg", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.gcloud",
+	"~/.kube", "~/.docker", "~/.git-credentials", "~/.netrc", "~/.npmrc",
+	"~/.bunfig.toml", "~/.config/bun/bunfig.toml", "~/.vault-token", "~/.credentials",
+	"~/.secrets", "~/.keys", "~/.pki", "~/.terraform.d", "~/.config/op",
+	"~/.password-store", "~/.1password",
+	"~/.zshrc", "~/.zprofile", "~/.zshenv", "~/.zlogin", "~/.zlogout",
+	"~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.bash_logout", "~/.profile",
+	"~/.config/fish", "~/.env", "~/.envrc",
+	"~/.bash_history", "~/.zsh_history", "~/.history", "~/.python_history",
+	...(process.platform === "darwin" ? [
+		"~/Library/Keychains", "~/Library/Group Containers/2BUA8C4S2C.com.1password",
+		"~/Library/Containers/com.1password.1password", "~/Library/Safari",
+		"~/Library/Messages", "~/Library/Mail", "~/Library/Cookies", "~/Library/Containers/com.apple.Safari",
+		...["Google/Chrome", "Chromium", "Firefox", "Microsoft Edge", "Arc", "BraveSoftware",
+			"Vivaldi", "com.operasoftware.Opera", "1Password", "MobileSync",
+		].map((name) => "~/Library/Application Support/" + name),
+	] : [
+		"~/.op", "~/.local/share/keyrings", "~/.config/google-chrome", "~/.config/chromium",
+		"~/.mozilla/firefox", "~/.config/microsoft-edge", "~/.config/BraveSoftware",
+		"~/.config/vivaldi", "~/.config/opera",
+	]),
+];
+
 export const DEFAULT_CONFIG: Required<
 	Pick<NativeSandboxConfig, "enabled" | "backend">
 > &
@@ -120,17 +146,9 @@ export const DEFAULT_CONFIG: Required<
 		mode: "sandboxed",
 		allowRead: [":root"],
 		denyRead: [
-			"~/.ssh",
-			"~/.aws",
-			"~/.azure",
-			"~/.gnupg",
-			"~/.kube",
-			"~/.docker",
-			"~/.netrc",
+			...nonoHomeDenies,
 			...nonoState,
-			"~/.npmrc",
 			"~/.pypirc",
-			"~/.config/gcloud",
 			"~/.config/gh",
 			"~/.config/glab-cli",
 			"~/.config/pi-nono",

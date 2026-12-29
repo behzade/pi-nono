@@ -21,7 +21,7 @@ Use Linux 6.7+ for port grants. Nix users can use the repository flake.
 
 | Resource | Default access |
 | --- | --- |
-| Computer files | Read, except protected credentials and secrets |
+| Computer files | Read, except protected credentials, shell configs and history, browser data, and other private files |
 | Workspace and system temporary directories | Read and write |
 | Workspace `.env`, `.env.*`, `*.pem`, and `*.key` files | Denied |
 | Existing user caches, logs, state, and Jujutsu configuration | Read and write |

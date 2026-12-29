@@ -16,8 +16,8 @@ export interface IoPermission {
 }
 
 export const NONO_STATE_DIRS = [".nono", ".local/state/nono", ".config/nono"] as const;
+export const SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain";
 const protectedHomeRoots = [".ssh", ".aws", ".gnupg", ...NONO_STATE_DIRS, ".config/pi-nono"];
-const protectedSystemRoots = ["/dev"];
 const protectedWriteRoots = [".pi", ".codex"];
 const protectedAuthFiles = [
 	".pi/agent/auth.json",
@@ -61,36 +61,30 @@ export function isInside(root: string, path: string): boolean {
 	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`));
 }
 
-export function isProtectedPath(path: string): boolean {
+function protectedSystemPath(path: string, write: boolean): boolean {
+	return isInside("/dev", path) || (process.platform === "darwin" &&
+		isInside(dirname(SYSTEM_KEYCHAIN), path) && (write || path !== SYSTEM_KEYCHAIN));
+}
+
+export function isProtectedPath(path: string, write = false): boolean {
 	const home = canonicalize(homedir());
 	const lexical = resolve(path);
-	const protectedRoots = [
-		...protectedHomeRoots.map((name) => resolve(home, name)),
-		...protectedSystemRoots.map((path) => resolve(path)),
-	];
+	const roots = write ? [...protectedHomeRoots, ...protectedWriteRoots] : protectedHomeRoots;
+	const protectedRoots = roots.map((name) => resolve(home, name));
 	const protectedFiles = protectedAuthFiles.map((name) => resolve(home, name));
+	const blocked = (path: string) => protectedSystemPath(path, write) ||
+		protectedRoots.some((root) => isInside(root, path)) || protectedFiles.includes(path);
 	// Check fixed host paths before realpath. The OS sandbox may make those
 	// roots unreadable even to a test process, and a protected path must still
 	// be recognized without probing it.
-	if (protectedRoots.some((root) => isInside(root, lexical))) return true;
-	if (protectedFiles.includes(lexical)) return true;
+	if (blocked(lexical)) return true;
 
 	const actual = canonicalize(path);
-	if (protectedRoots.some((root) => isInside(root, actual))) return true;
-	if (protectedFiles.includes(actual)) return true;
-	return actual
-		.split(sep)
-		.some((part) => secretNames.some((pattern) => pattern.test(part)));
+	return blocked(actual) || actual.split(sep).some((part) => secretNames.some((pattern) => pattern.test(part)));
 }
 
 export function isProtectedWritePath(path: string): boolean {
-	if (isProtectedPath(path)) return true;
-	const home = canonicalize(homedir());
-	const lexical = resolve(path);
-	const protectedRoots = protectedWriteRoots.map((name) => resolve(home, name));
-	if (protectedRoots.some((root) => isInside(root, lexical))) return true;
-	const actual = canonicalize(path);
-	return protectedRoots.some((root) => isInside(root, actual));
+	return isProtectedPath(path, true);
 }
 
 function namedControlRoot(path: string, name: ".git"): string | undefined {

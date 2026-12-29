@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -9,6 +10,7 @@ import { NonoClient } from "./nono-client.ts";
 import { resolvePackagedExecutables, resolveSystemBubblewrap } from "./packaged-executables.ts";
 import { DEFAULT_CONFIG, withAccessModes, type NativeSandboxConfig } from "./sandbox-config.ts";
 import { buildSandboxExecRequest } from "./sandbox-policy.ts";
+import { isProtectedOrDenied } from "./io-policy.ts";
 
 const native = process.env.PI_NONO_TEST_NATIVE;
 const nativeOptions = { skip: !native && "set PI_NONO_TEST_NATIVE to packaged or a fixed nono path" };
@@ -49,12 +51,29 @@ async function nativeSandbox(t: TestContext, defaults: CommandOptions = {}) {
 	return { cwd, run, exec };
 }
 
+test("Pi covers the pinned executable's required deny groups", nativeOptions, () => {
+	assert(native);
+	assert.equal(homedir(), join(tmpdir(), "..", "home"), "requires test-setup.ts");
+	const binary = native === "packaged" ? resolvePackagedExecutables().nonoPath : native;
+	const groups = (...names: string[]) => JSON.parse(execFileSync(binary, ["profile", "groups", "--json", ...names], {
+		encoding: "utf8",
+	}));
+	for (const group of groups()) {
+		if (!group.required || !group.deny?.access) continue;
+		for (const { expanded } of groups(group.name).deny.access) {
+			for (const op of ["read", "write"] as const) {
+				assert(isProtectedOrDenied(expanded, op, DEFAULT_CONFIG, tmpdir()), `${group.name} ${op} ${expanded}`);
+			}
+		}
+	}
+});
+
 test("native sandbox enforces protected files, approved Git access, and independent file modes", nativeOptions, async (t) => {
 	const { cwd, run, exec } = await nativeSandbox(t, { hosts: ["example.com"] });
 	const home = homedir();
 	for (const dir of [
 		join(home, ".ssh"), join(home, ".cache"), join(home, ".config/pi-nono"),
-		join(home, ".local/state/nono"), join(cwd, ".git"), join(cwd, ".pi"),
+		join(home, ".local/state/nono"), join(home, ".config/fish"), join(cwd, ".git"), join(cwd, ".pi"),
 	]) {
 		mkdirSync(dir, { recursive: true });
 		writeFileSync(join(dir, "fixture"), "sample", { flag: "wx" });
@@ -68,7 +87,7 @@ test("native sandbox enforces protected files, approved Git access, and independ
 			test "$(cat "$path")" = sample
 			if echo bad >> "$path"; then exit 10; fi
 		done
-		for path in .env fixture.key "$HOME/.ssh/fixture" "$HOME/.config/pi-nono/fixture" "$HOME/.local/state/nono/fixture"; do
+		for path in .env fixture.key "$HOME/.ssh/fixture" "$HOME/.config/pi-nono/fixture" "$HOME/.local/state/nono/fixture" "$HOME/.config/fish/fixture"; do
 			if cat "$path"; then exit 11; fi
 			if echo bad >> "$path"; then exit 12; fi
 		done

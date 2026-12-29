@@ -43,6 +43,11 @@ test("hard protected paths and exact network hosts remain strict", () => {
 	assert.equal(isProtectedPath(join(homedir(), ".config", "pi-nono", "sandbox.json")), true);
 	assert.equal(isProtectedPath(join(homedir(), ".nono", "sessions")), true);
 	assert.equal(isProtectedWritePath(join(homedir(), ".config", "pi-nono", "sessions")), true);
+	if (process.platform === "darwin") {
+		assert.equal(isProtectedPath("/Library/Keychains/another.keychain"), true);
+		assert.equal(isProtectedPath("/Library/Keychains/System.keychain"), false);
+		assert.equal(isProtectedWritePath("/Library/Keychains/System.keychain"), true);
+	}
 	assert.equal(normalizeNetworkHost("API.Example.COM."), "api.example.com");
 	assert.equal(normalizeNetworkHost("[::1]"), "::1");
 	assert.throws(() => normalizeNetworkHost("https://example.com"), /exact hostname/);

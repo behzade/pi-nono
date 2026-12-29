@@ -17,7 +17,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { readProxyDenials } from "./denial-summary.ts";
 import { assertNonoPath } from "./filesystem-pattern.ts";
-import { isInside, isMissingPath, normalizeAllowedHost } from "./io-permissions.ts";
+import { isInside, isMissingPath, normalizeAllowedHost, SYSTEM_KEYCHAIN } from "./io-permissions.ts";
 import { matchesPathRule } from "./io-policy.ts";
 import { macosDenies } from "./macos-denies.ts";
 import { assertSafePolicyStorage, piNonoConfigRoot } from "./policy-storage.ts";
@@ -35,7 +35,6 @@ import {
 const READY_TIMEOUT_MS = 10_000;
 const SHUTDOWN_GRACE_MS = 500;
 const CHILD_HOME_HANDOFF = "PI_NONO_CHILD_HOME";
-const SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain";
 
 export class NonoClientError extends Schema.TaggedError<NonoClientError>()(
 	"NonoClientError",

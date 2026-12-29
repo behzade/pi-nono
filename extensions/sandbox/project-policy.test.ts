@@ -148,6 +148,19 @@ test("machine denies and protected control paths take precedence", () => {
 	}, cwd, machine), /protected or machine-denied/);
 });
 
+test("shell configuration cannot be granted or reported as already active", () => {
+	assert.equal(homedir(), join(tmpdir(), "..", "home"), "requires test-setup.ts");
+	const cwd = workspace();
+	const fish = join(homedir(), ".config/fish/config.fish");
+	mkdirSync(dirname(fish), { recursive: true });
+	writeFileSync(fish, "fixture", { flag: "wx" });
+	for (const access of ["read", "write"] as const) {
+		const right = { kind: "filesystem", path: fish, scope: "file", access } as const;
+		assert.throws(() => addSessionAccess(basePolicy(), [right], cwd, machine), /protected or machine-denied/);
+		assert.equal(activateStoredSessionPolicy({ version: 1, rights: [right] }, cwd, machine).inactive.length, 1);
+	}
+});
+
 test("stored grants activate independently and stale paths become inactive", () => {
 	const cwd = workspace();
 	const stale = join(cwd, "stale");
