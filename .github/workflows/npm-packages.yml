@@ -45,13 +45,14 @@ jobs:
 
   native:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: macos-15
             target: aarch64-darwin
             platform: darwin
             arch: arm64
-          - runner: ubuntu-latest
+          - runner: ubuntu-26.04
             target: x86_64-linux
             platform: linux
             arch: x64
@@ -63,12 +64,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.19.0
-      - name: Install system Bubblewrap
+      - name: Install Bubblewrap and AppArmor
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap
-      - name: Build and test the packaged sandbox
+          sudo apt-get install -y bubblewrap apparmor
+      - name: Build and install the npm packages
         run: |
           mkdir -p dist/tarballs
           bash packaging/npm/download-nono.sh "${{ matrix.target }}" "$PWD/dist/download"
@@ -79,17 +80,35 @@ jobs:
           npm pack "./dist/npm/$NATIVE" --pack-destination dist/tarballs
           npm pack ./dist/npm/pi-nono --pack-destination dist/tarballs
           version=$(node -p "require('./extensions/sandbox/package.json').version")
+          # The Node tests run outside Pi's loader, which normally supplies this peer.
+          typebox=$(node -p "require('./extensions/sandbox/package.json').devDependencies.typebox")
           mkdir dist/install
           cd dist/install
           npm init -y
           npm install --ignore-scripts --legacy-peer-deps \
             "../tarballs/$NATIVE-$version.tgz" \
             "../tarballs/pi-nono-$version.tgz" \
-            @earendil-works/pi-coding-agent@0.84.2
+            @earendil-works/pi-coding-agent@0.84.2 "typebox@$typebox"
           # Node only strips TypeScript outside node_modules.
           cp -R node_modules/pi-nono smoke
           cp ../../extensions/sandbox/{test-setup,*.test}.ts smoke/
-          (cd smoke && PI_NONO_TEST_NATIVE=packaged node --import ./test-setup.ts --test *.test.ts)
+      - name: Test the packaged sandbox
+        working-directory: dist/install/smoke
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Only verified nono inherits bwrap's profile to create its network
+            # namespace. Ubuntu still strips capabilities from the command.
+            nono=$(node -p "require('./packaged-executables.ts').resolvePackagedExecutables().nonoPath")
+            profile=/etc/apparmor.d/bwrap-userns-restrict
+            mkdir apparmor apparmor/local
+            printf 'priority=10 "%s" rmix,\n' "$nono" > apparmor/local/bwrap-userns-restrict
+            trap 'sudo apparmor_parser -r -K "$profile"' EXIT
+            sudo apparmor_parser -r -K -I "$PWD/apparmor" "$profile"
+          fi
+          PI_NONO_TEST_NATIVE=packaged node --import ./test-setup.ts --test *.test.ts
+      - name: Load the extension in Pi
+        working-directory: dist/install
+        run: |
           mkdir home
           HOME="$PWD/home" PI_OFFLINE=1 ./node_modules/.bin/pi --no-extensions \
             -e "$PWD/node_modules/pi-nono/index.ts" --list-models >/dev/null
