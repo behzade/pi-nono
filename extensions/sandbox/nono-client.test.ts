@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,6 +14,7 @@ import {
 } from "./nono-client.ts";
 import { LINUX_NONO_HOME } from "./linux-deny-layer.ts";
 import { buildSandboxExecRequest } from "./sandbox-policy.ts";
+import { formatDenialSummary, readProxyDenials } from "./denial-summary.ts";
 
 function request(network: SandboxExecRequest["policy"]["network"]): SandboxExecRequest {
 	return {
@@ -46,42 +47,37 @@ test("one-shot commands close stdin; interactive jobs keep a writable pipe", () 
 });
 
 test("profile maps exact filesystem scopes and blocks network by default", () => {
-	const profile = buildNonoProfile(request({ mode: "blocked" }), "linux") as {
-		filesystem: Record<string, string[]>;
-		network: { block: boolean; allow_domain: string[] };
-	};
+	const profile = buildNonoProfile(request({ mode: "blocked" }), "linux");
 	assert.deepEqual(profile.filesystem.allow, ["/work"]);
 	assert.deepEqual(profile.filesystem.read, existsSync("/nix/store") ? ["/nix/store", "/work"] : ["/work"]);
 	const devices = ["/dev/null", "/dev/random", "/dev/urandom", "/dev/zero"].filter(existsSync).sort();
 	assert.deepEqual(profile.filesystem.allow_file, devices);
 	assert.deepEqual(profile.filesystem.read_file, [...devices, "/outside/input.txt"].sort());
-	assert.equal(profile.network.block, true);
-	assert.deepEqual(profile.network.allow_domain, []);
-});
-
-test("Linux delegates overlapping denies to the mount layer while macOS keeps Seatbelt denies", () => {
-	const value = request({ mode: "blocked" });
-	value.policy.denies = [{ access: "read_write", pattern: "/work/.env", scope: "file" }];
-	const linux = buildNonoProfile(value, "linux") as { filesystem: { deny: string[] } };
-	const macos = buildNonoProfile(value, "darwin") as { filesystem: { deny: string[] } };
-	assert.deepEqual(linux.filesystem.deny, []);
-	assert.deepEqual(macos.filesystem.deny, ["/work/.env"]);
+	assert.deepEqual(profile.network, { block: true, allow_domain: [] });
+	assert.deepEqual(profile.security, {
+		signal_mode: "isolated", capability_elevation: false, session_socket_auth: true,
+	});
 });
 
 test("macOS grants Zig the exact machine trust-store file", () => {
 	const trustStore = "/Library/Keychains/System.keychain";
-	const darwin = buildNonoProfile(request({ mode: "blocked" }), "darwin") as {
-		filesystem: { read_file: string[]; bypass_protection: string[] };
-	};
-	const linux = buildNonoProfile(request({ mode: "blocked" }), "linux") as {
-		filesystem: { read_file: string[]; bypass_protection: string[] };
-	};
+	const darwin = buildNonoProfile(request({ mode: "blocked" }), "darwin");
+	const linux = buildNonoProfile(request({ mode: "blocked" }), "linux");
 
 	assert(darwin.filesystem.read_file.includes(trustStore));
 	assert(darwin.filesystem.bypass_protection.includes(trustStore));
 	assert.equal(linux.filesystem.read_file.includes(trustStore), false);
 	assert.equal(linux.filesystem.bypass_protection.includes(trustStore), false);
 	assert.equal(darwin.filesystem.read_file.includes("/Library/Keychains"), false);
+	const denied = request({ mode: "blocked" });
+	denied.policy.denies = [{ scope: "tree", access: "read", pattern: "/Library/Keychains" }];
+	const files = buildNonoProfile(denied, "darwin").filesystem;
+	assert(!files.read_file.includes(trustStore));
+	assert(!files.bypass_protection.includes(trustStore));
+	const broad = request({ mode: "blocked" });
+	broad.policy.grants.push({ access: "write", path: "/Library", scope: "tree", missing_path: "reject" });
+	const broadFiles = buildNonoProfile(broad, "darwin").filesystem;
+	assert(!broadFiles.bypass_protection.includes(trustStore));
 });
 
 test("root access avoids Nono state on Linux and uses native protection on macOS", () => {
@@ -91,23 +87,18 @@ test("root access avoids Nono state on Linux and uses native protection on macOS
 		{ access: "read", path: "/", scope: "tree", missing_path: "reject" },
 		{ access: "write", path: "/", scope: "tree", missing_path: "reject" },
 	];
-	const linux = buildNonoProfile(value, "linux") as {
-		allow_parent_of_protected?: boolean;
-		filesystem: { allow: string[]; read_file: string[]; bypass_protection: string[] };
-		network: { block: boolean; allow_domain: string[] };
-	};
-	const darwin = buildNonoProfile(value, "darwin") as {
-		allow_parent_of_protected: boolean;
-		filesystem: { allow: string[]; bypass_protection: string[] };
-	};
+	const linux = buildNonoProfile(value, "linux");
+	const darwin = buildNonoProfile(value, "darwin");
 
 	assert.equal(linux.filesystem.allow.includes("/"), false);
 	assert(linux.filesystem.allow.includes("/tmp"));
 	assert.equal(linux.filesystem.allow.includes("/dev"), false);
-	assert.equal(linux.filesystem.bypass_protection.includes("/"), false);
+	assert.deepEqual(linux.filesystem.bypass_protection, []);
 	assert.equal(linux.allow_parent_of_protected, undefined);
-	assert.deepEqual(darwin.filesystem.allow, ["/"]);
-	assert(darwin.filesystem.bypass_protection.includes("/"));
+	assert(!darwin.filesystem.allow.includes("/"));
+	assert(darwin.filesystem.allow.includes("/tmp"));
+	assert(!darwin.filesystem.bypass_protection.includes("/"));
+	assert(darwin.filesystem.bypass_protection.includes("/tmp"));
 	assert.equal(darwin.allow_parent_of_protected, true);
 	assert.equal(linux.network.block, false);
 	assert.deepEqual(linux.network.allow_domain, []);
@@ -128,26 +119,71 @@ test("Linux Nono launch restores HOME only inside the sandboxed command", () => 
 	assert.equal(result.stdout, "/home/test|unset");
 });
 
-test("profile maps exact hosts without enabling unrestricted network", () => {
-	const profile = buildNonoProfile(request({
-		mode: "proxy",
-		allowed_hosts: ["api.example.com", "192.0.2.1"],
-		local_ports: [3000],
-	})) as { network: { block: boolean; allow_domain: string[]; open_port: number[] } };
-	assert.equal(profile.network.block, false);
-	assert.deepEqual(profile.network.allow_domain, ["api.example.com", "192.0.2.1"]);
-	assert.deepEqual(profile.network.open_port, [3000]);
+test("Linux isolates the network unless the command needs direct ports or full access", () => {
+	const sockets = { af_unix_mediation: "pathname" };
+	const isolated = { ...sockets, isolate: { network: true } };
+	const hosts = ["example.org", "192.0.2.1", "::1"];
+	const ports = [3000, 43127];
+	const profile = (network: SandboxExecRequest["policy"]["network"]) => buildNonoProfile(request(network), "linux");
+	assert.deepEqual(profile({ mode: "blocked" }).linux, isolated);
+	assert.deepEqual(profile({ mode: "proxy", allowed_hosts: hosts, local_ports: [] }).linux, isolated);
+	assert.equal(profile({ mode: "full" }).linux, undefined);
+
+	const proxy = profile({ mode: "proxy", allowed_hosts: hosts, local_ports: ports });
+	assert.deepEqual(proxy.linux, sockets);
+	assert.deepEqual(proxy.network, {
+		block: false, allow_domain: ["example.org", "192.0.2.1", "[::1]"], open_port: ports,
+	});
+	const loopback = request({ mode: "loopback", ports });
+	for (const platform of ["linux", "darwin"] as const) {
+		const { linux, network } = buildNonoProfile(loopback, platform);
+		assert.deepEqual(linux, platform === "linux" ? sockets : undefined);
+		assert.deepEqual(network, { block: true, allow_domain: [], open_port: ports });
+	}
 });
 
-test("local endpoints map only their exact approved ports", () => {
-	for (const platform of ["linux", "darwin"] as const) {
-		const profile = buildNonoProfile(
-			request({ mode: "loopback", ports: [3000, 43127] }),
-			platform,
-		) as { network: { open_port: number[]; open_port_range?: unknown } };
-		assert.deepEqual(profile.network.open_port, [3000, 43127]);
-		assert.equal(profile.network.open_port_range, undefined);
-	}
+test("macOS broad grants preserve protected descendants and quote write-only denies", () => {
+	const value = request({ mode: "blocked" });
+	value.policy.base_rights[0].path = "/";
+	const pattern = '/work/quoted "folder"/.pi';
+	value.policy.denies = [
+		{ access: "read_write", scope: "glob", pattern: "/work/**/.env" },
+		{ access: "write", scope: "tree", pattern },
+	];
+	const profile = buildNonoProfile(value, "darwin");
+	assert.deepEqual(buildNonoProfile(value, "linux").filesystem.deny, []);
+	const files = profile.filesystem;
+	assert.deepEqual(files.bypass_protection, ["/Library/Keychains/System.keychain"]);
+	assert.deepEqual(files.deny, ["/work/**/.env"]);
+	assert.deepEqual(profile.unsafe_macos_seatbelt_rules, [
+		`(deny file-write* (subpath ${JSON.stringify(pattern)}))`,
+	]);
+	value.policy.denies[1].pattern = "/work/unsafe\nname";
+	assert.throws(() => buildNonoProfile(value, "darwin"), /Invalid nono path/);
+	value.policy.denies = [];
+	value.policy.base_rights[1].path = "/work/*";
+	assert.throws(() => buildNonoProfile(value, "darwin"), /glob/);
+	value.policy.base_rights[1].path = "/work/$HOME";
+	assert.throws(() => buildNonoProfile(value, "darwin"), /variable/);
+});
+
+test("proxy hints keep at most three exact blocked hosts and ignore other errors", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-proxy-hints-"));
+	const log = join(root, "proxy.log");
+	const line = (host: string, category = "host_denied") =>
+		`2026-12-29T08:24:38Z  INFO proxy request denied mode=connect host=${host} port=443 decision=deny reason=redacted denial_category=${category}\n`;
+	writeFileSync(log, [
+		line("stale.invalid"), "x".repeat(65_536), "\n",
+		line("network.invalid", "upstream_connect_failed"), line("github"),
+		line("blocked.invalid/private"), line("user:secret@blocked.invalid"),
+		line("BLOCKED.INVALID"), line("blocked.invalid"), line("[::1]"), line("two.invalid"), line("too-many.invalid"),
+	].join(""));
+	const denials = readProxyDenials(log);
+	assert.deepEqual(denials.map((denial) => denial.path), ["blocked.invalid", "::1", "two.invalid"]);
+	assert.match(formatDenialSummary(denials, false) ?? "", /blocked\.invalid, ::1, two\.invalid/);
+	symlinkSync(log, join(root, "alias"));
+	assert.deepEqual(readProxyDenials(join(root, "alias")), []);
+	assert.deepEqual(readProxyDenials(join(root, "missing")), []);
 });
 
 const zigHttpsHost = "deps.files.ghostty.org";

@@ -12,8 +12,15 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { isIPv6 } from "node:net";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { readProxyDenials } from "./denial-summary.ts";
+import { assertNonoPath } from "./filesystem-pattern.ts";
+import { isInside, isMissingPath, normalizeAllowedHost } from "./io-permissions.ts";
+import { matchesPathRule } from "./io-policy.ts";
+import { macosDenies } from "./macos-denies.ts";
+import { assertSafePolicyStorage, piNonoConfigRoot } from "./policy-storage.ts";
 import { Effect, Schema } from "effect";
 import type {
 	SandboxExecRequest,
@@ -28,6 +35,7 @@ import {
 const READY_TIMEOUT_MS = 10_000;
 const SHUTDOWN_GRACE_MS = 500;
 const CHILD_HOME_HANDOFF = "PI_NONO_CHILD_HOME";
+const SYSTEM_KEYCHAIN = "/Library/Keychains/System.keychain";
 
 export class NonoClientError extends Schema.TaggedError<NonoClientError>()(
 	"NonoClientError",
@@ -42,9 +50,6 @@ const nonoError = (cause: unknown) => new NonoClientError({
 interface PendingProcess {
 	child: ChildProcess;
 	profileDirectory: string;
-	outputBytes: number;
-	outputLimit: number;
-	truncated: boolean;
 }
 
 /** One-shot bash is not a TTY. Keep stdin open only when a job will write to it. */
@@ -88,35 +93,29 @@ export class NonoClient {
 	): Promise<SandboxExecResult> {
 		if (this.#closed) return Promise.reject(new Error("nono sandbox client is closed"));
 		if (this.#pending.has(request.id)) return Promise.reject(new Error(`Duplicate command ID: ${request.id}`));
-		const sandboxLaunch = process.platform === "linux"
-			? prepareLinuxNonoLaunch(request.command, request.env)
-			: { command: request.command, environment: request.env };
-		const profileDirectory = mkdtempSync(join(tmpdir(), ".pi-nono-"));
-		const profilePath = join(profileDirectory, "profile.json");
-		const nonoArgs = [
-			"--silent",
-			"run",
-			"--profile",
-			profilePath,
-			"--",
-			sandboxLaunch.command.program,
-			...sandboxLaunch.command.args,
-		];
-		let launch: { program: string; args: string[] };
+		// Other commands can write to the system temp directory. Keep command
+		// profiles under the same protected root as the session grants.
+		const root = piNonoConfigRoot();
+		assertSafePolicyStorage(root, "commands", "command profiles", true);
+		const profileDirectory = mkdtempSync(join(root, "commands", "run-"));
+		let child: ChildProcess;
+		let proxyLog: string | undefined;
 		try {
+			const launch = prepareNonoLaunch(request, profileDirectory);
+			proxyLog = launch.proxyLog;
 			prepareMissingRights([...request.policy.base_rights, ...request.policy.grants]);
-			launch = process.platform === "linux"
-				? buildLinuxDenyLaunch(
-						this.#bwrapPath,
-						this.#path,
-						nonoArgs,
-						request,
-						profileDirectory,
-					)
-				: { program: this.#path, args: nonoArgs };
-			writeFileSync(profilePath, `${JSON.stringify(buildNonoProfile(request), null, 2)}\n`, {
+			const { program, args } = process.platform === "linux"
+				? buildLinuxDenyLaunch(this.#bwrapPath, this.#path, launch.args, request, profileDirectory)
+				: { program: this.#path, args: launch.args };
+			writeFileSync(join(profileDirectory, "profile.json"), `${JSON.stringify(launch.profile, null, 2)}\n`, {
 				mode: 0o600,
 				flag: "wx",
+			});
+			child = spawn(program, args, {
+				cwd: request.cwd,
+				env: launch.environment,
+				stdio: sandboxCommandStdio(request.interactive === true),
+				detached: true,
 			});
 		} catch (error) {
 			rmSync(profileDirectory, { recursive: true, force: true });
@@ -124,23 +123,13 @@ export class NonoClient {
 		}
 
 		return new Promise((resolve, reject) => {
-			const child = spawn(launch.program, launch.args, {
-				cwd: request.cwd,
-				env: sandboxLaunch.environment,
-				stdio: sandboxCommandStdio(request.interactive === true),
-				detached: true,
-			});
-			const pending: PendingProcess = {
-				child,
-				profileDirectory,
-				outputBytes: 0,
-				outputLimit: request.policy.output_limit_bytes,
-				truncated: false,
-			};
-			this.#pending.set(request.id, pending);
+			this.#pending.set(request.id, { child, profileDirectory });
+			let remaining = Math.max(0, request.policy.output_limit_bytes);
+			let truncated = false;
 			child.stdin?.on("error", () => { /* Process closed stdin between interaction and write. */ });
 			let timedOut = false;
 			let cancelled = false;
+			let failed = false;
 			const timeout = request.timeout_ms === null
 				? undefined
 				: setTimeout(() => {
@@ -153,25 +142,27 @@ export class NonoClient {
 			};
 			signal?.addEventListener("abort", abort, { once: true });
 			const emit = (chunk: Buffer) => {
-				const remaining = Math.max(0, pending.outputLimit - pending.outputBytes);
 				const visible = chunk.subarray(0, remaining);
-				pending.outputBytes += visible.length;
+				remaining -= visible.length;
 				if (visible.length > 0) onData(visible);
-				if (visible.length < chunk.length) pending.truncated = true;
+				if (visible.length < chunk.length) truncated = true;
 			};
-			child.stdout.on("data", emit);
-			child.stderr.on("data", emit);
+			child.stdout?.on("data", emit);
+			child.stderr?.on("data", emit);
 			child.once("spawn", () => onStarted?.(child.pid ?? 0));
 			child.once("error", (error) => {
+				failed = true;
 				cleanup();
 				reject(error);
 			});
 			child.once("close", (code) => {
+				if (failed) return; // Node emits close after a spawn error.
+				const denials = code && proxyLog ? readProxyDenials(proxyLog) : [];
 				cleanup();
-				if (pending.truncated) onData(Buffer.from("\n[Sandbox output truncated at the configured limit]\n"));
+				if (truncated) onData(Buffer.from("\n[Sandbox output truncated at the configured limit]\n"));
 				if (cancelled || signal?.aborted) reject(new Error("aborted"));
 				else if (timedOut) reject(new Error(`timeout:${request.timeout_ms === null ? "nono" : request.timeout_ms / 1000}`));
-				else resolve({ exitCode: code ?? 1, denials: [], denialsComplete: false });
+				else resolve({ exitCode: code ?? 1, denials, denialsComplete: false });
 			});
 
 			const cleanup = () => {
@@ -219,6 +210,42 @@ export class NonoClient {
 	}
 }
 
+function prepareNonoLaunch(request: SandboxExecRequest, directory: string) {
+	const linux = process.platform === "linux";
+	const { command, environment: source } = linux
+		? prepareLinuxNonoLaunch(request.command, request.env)
+		: { command: request.command, environment: request.env };
+	const environment = nonoEnvironment(source);
+	const supervisorOnly: string[] = [];
+	// nono needs an absolute HOME even when the shell inherits nothing.
+	if (environment.HOME === undefined) {
+		environment.HOME = homedir();
+		supervisorOnly.push("HOME");
+	}
+	// Only the protected supervisor log can supply hints. The child controls
+	// stdout and stderr, and full file access also gives it access to the log.
+	const audit = request.policy.network.mode === "proxy" &&
+		request.policy.filesystem_mode !== "full" && environment.RUST_LOG === undefined;
+	// --silent sets RUST_LOG=off even when we did not request a log.
+	if (environment.RUST_LOG === undefined) supervisorOnly.push("RUST_LOG");
+	if (audit) environment.RUST_LOG = "nono_proxy::audit=info";
+
+	const root = linux ? LINUX_NONO_HOME : directory;
+	return {
+		environment,
+		profile: {
+			...buildNonoProfile(request),
+			...(supervisorOnly.length ? { environment: { deny_vars: supervisorOnly } } : {}),
+		},
+		proxyLog: audit ? join(directory, linux ? "nono-home" : "", "proxy.log") : undefined,
+		args: [
+			"--silent",
+			...(audit ? ["--log-file", join(root, "proxy.log")] : []),
+			"run", "--profile", join(root, "profile.json"), "--", command.program, ...command.args,
+		],
+	};
+}
+
 /** Keep Nono state outside broad grants, then restore the application's HOME inside Bash. */
 export function prepareLinuxNonoLaunch(
 	command: SandboxExecRequest["command"],
@@ -228,7 +255,7 @@ export function prepareLinuxNonoLaunch(
 		throw new Error("Linux Nono commands must use a shell with exactly one -c script");
 	}
 	const originalHome = environment.HOME;
-	const launchEnvironment = { ...environment, HOME: LINUX_NONO_HOME };
+	const launchEnvironment: NodeJS.ProcessEnv = { ...environment, HOME: LINUX_NONO_HOME };
 	const restoreHome = originalHome === undefined
 		? `unset HOME ${CHILD_HOME_HANDOFF}`
 		: `export HOME="$${CHILD_HOME_HANDOFF}"\nunset ${CHILD_HOME_HANDOFF}`;
@@ -243,55 +270,52 @@ export function prepareLinuxNonoLaunch(
 	};
 }
 
+// nono accepts grants, credentials and approval settings from NONO_* variables.
+function nonoEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return Object.fromEntries(Object.entries(environment).filter(([name]) => !name.startsWith("NONO_")));
+}
+
 export function buildNonoProfile(
 	request: SandboxExecRequest,
 	platform: NodeJS.Platform = process.platform,
-): Record<string, unknown> {
-	const requestedRights = [...request.policy.base_rights, ...request.policy.grants];
-	const rights = platform === "linux"
-		? expandLinuxRootRights(requestedRights)
-		: requestedRights;
-	const runtimeDeviceFiles = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"]
-		.filter(existsSync);
-	const runtimeConfigFiles = [join(homedir(), ".gitconfig")].filter(existsSync);
-	const runtimeConfigDirectories = [join(homedir(), ".config", "git")].filter(existsSync);
-	// Zig reads this database directly after the default-readable system roots.
-	const runtimeTrustFiles = platform === "darwin"
-		? ["/Library/Keychains/System.keychain"]
+) {
+	const rights = expandRootRights([...request.policy.base_rights, ...request.policy.grants], platform);
+	for (const { path, scope } of rights) assertNonoPath(path, scope);
+	for (const { pattern, scope } of request.policy.denies) assertNonoPath(pattern, scope);
+	for (const path of request.policy.unix_socket_roots) assertNonoPath(path, "socket");
+	const devices = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"].filter(existsSync);
+	const readDirs = ["/nix/store", join(homedir(), ".config", "git")].filter(existsSync);
+	const readFiles = [join(homedir(), ".gitconfig")].filter(existsSync);
+	// nono combines all covering grants when it lifts a deny. Keep the system
+	// trust file read-only, even if a parent has a write grant.
+	const trustFiles = platform === "darwin" &&
+		!rights.some(({ path, access }) => access === "write" && isInside(path, SYSTEM_KEYCHAIN)) &&
+		!request.policy.denies.some(({ pattern }) => matchesPathRule(pattern, SYSTEM_KEYCHAIN, request.cwd))
+		? [SYSTEM_KEYCHAIN]
 		: [];
-	const runtimeReadFiles = [...runtimeConfigFiles, ...runtimeTrustFiles];
-	const protectionBypassPaths = [...new Set([
-		...rights.map((right) => right.path),
-		...runtimeDeviceFiles,
-		...runtimeReadFiles,
-		...runtimeConfigDirectories,
-	])].sort();
-	const seatbeltDenies = request.policy.denies;
+	// A directory bypass lifts *every* nested deny, including our own.
+	// Only full file mode intentionally overrides nono's built-in protections.
+	const bypass = platform === "darwin" && request.policy.filesystem_mode === "full"
+		? rights.filter((right) => right.access === "write").map((right) => right.path)
+		: trustFiles;
+	const { deny, rules } = platform === "darwin"
+		? macosDenies(request.policy.denies)
+		: { deny: [], rules: [] };
 	const filesystem = {
 		allow: rightPaths(rights, "write", "tree"),
-		read: [...new Set([
-			...rightPaths(rights, "read", "tree"),
-			...(existsSync("/nix/store") ? ["/nix/store"] : []),
-			...runtimeConfigDirectories,
-		])].sort(),
-		allow_file: [...new Set([
-			...rightPaths(rights, "write", "file"),
-			...runtimeDeviceFiles,
-		])].sort(),
-		read_file: [...new Set([
-			...rightPaths(rights, "read", "file"),
-			...runtimeDeviceFiles,
-			...runtimeReadFiles,
-		])].sort(),
-		bypass_protection: protectionBypassPaths,
+		read: rightPaths(rights, "read", "tree", readDirs),
+		allow_file: rightPaths(rights, "write", "file", devices),
+		read_file: rightPaths(rights, "read", "file", [...devices, ...readFiles, ...trustFiles]),
+		bypass_protection: [...new Set(bypass)].sort(),
 		unix_socket: [...request.policy.unix_socket_roots].sort(),
-		deny: platform === "linux"
-			? []
-			: [...new Set(seatbeltDenies.map((deny) => deny.pattern))].sort(),
+		deny,
 	};
 	const network = request.policy.network;
 	const unrestrictedNetwork = network.mode === "full";
-	const allowedHosts = network.mode === "proxy" ? network.allowed_hosts : [];
+	const allowedHosts = network.mode === "proxy" ? network.allowed_hosts.map((input) => {
+		const host = normalizeAllowedHost(input);
+		return isIPv6(host) ? `[${host}]` : host;
+	}) : [];
 	const localPorts = network.mode === "loopback"
 		? network.ports
 		: network.mode === "proxy"
@@ -299,7 +323,19 @@ export function buildNonoProfile(
 			: [];
 	return {
 		$schema: "https://nono.sh/schemas/nono-profile.schema.json",
-		extends: "default",
+		// nono includes default groups implicitly. Extending the named profile
+		// would also inherit its Linux socket grants and any user overrides.
+		groups: { exclude: ["system_write_macos", "system_write_linux"] },
+		workdir: { access: "none" },
+		security: { signal_mode: "isolated", capability_elevation: false, session_socket_auth: true },
+		...(platform === "linux" && !unrestrictedNetwork ? {
+			linux: {
+				af_unix_mediation: "pathname",
+				// Host loopback ports cannot be reached from a private network namespace.
+				...(localPorts.length === 0 ? { isolate: { network: true } } : {}),
+			},
+		} : {}),
+		...(rules.length ? { unsafe_macos_seatbelt_rules: rules } : {}),
 		...(platform === "darwin" && rights.some((right) => right.path === "/")
 			? { allow_parent_of_protected: true }
 			: {}),
@@ -317,16 +353,17 @@ export function buildNonoProfile(
 	};
 }
 
-/** Landlock cannot deny Nono state beneath `/`; snapshot its sibling root entries instead. */
-function expandLinuxRootRights(
-	rights: readonly SandboxFilesystemRight[],
+/** Landlock must exclude the supervisor's /dev. Seatbelt rejects root writes. */
+function expandRootRights(
+	rights: SandboxFilesystemRight[],
+	platform: NodeJS.Platform,
 ): SandboxFilesystemRight[] {
-	const rootAccess = rights
-		.filter((right) => right.path === "/" && right.scope === "tree")
-		.map((right) => right.access);
-	if (rootAccess.length === 0) return [...rights];
+	const expand = (right: SandboxFilesystemRight) =>
+		right.path === "/" && right.scope === "tree" && (platform === "linux" || right.access === "write");
+	const rootAccess = rights.filter(expand).map((right) => right.access);
+	if (rootAccess.length === 0) return rights;
 
-	const expanded = rights.filter((right) => right.path !== "/" || right.scope !== "tree");
+	const expanded = rights.filter((right) => !expand(right));
 	const protectedParent = dirname(LINUX_NONO_HOME);
 	for (const name of readdirSync("/")) {
 		const path = join("/", name);
@@ -350,25 +387,17 @@ function expandLinuxRootRights(
 	return expanded;
 }
 
-function isMissingPath(error: unknown): boolean {
-	return Boolean(
-		error &&
-			typeof error === "object" &&
-			"code" in error &&
-			["ENOENT", "ENOTDIR"].includes(String(error.code)),
-	);
-}
-
 function rightPaths(
 	rights: readonly SandboxFilesystemRight[],
 	access: "read" | "write",
 	scope: "file" | "tree",
+	extra: readonly string[] = [],
 ): string[] {
-	return [...new Set(
-		rights
-			.filter((right) => right.access === access && right.scope === scope)
-			.map((right) => right.path),
-	)].sort();
+	const paths = new Set(extra);
+	for (const right of rights) {
+		if (right.access === access && right.scope === scope) paths.add(right.path);
+	}
+	return [...paths].sort();
 }
 
 function prepareMissingRights(rights: readonly SandboxFilesystemRight[]): void {
@@ -384,9 +413,9 @@ function prepareMissingRights(rights: readonly SandboxFilesystemRight[]): void {
 
 async function checkNono(path: string): Promise<void> {
 	await new Promise<void>((resolve, reject) => {
-		const child = spawn(path, ["setup", "--check-only"], {
+		const child = spawn(path, ["--silent", "setup", "--check-only"], {
 			stdio: ["ignore", "ignore", "pipe"],
-			env: process.env,
+			env: nonoEnvironment(process.env),
 		});
 		let error = "";
 		child.stderr.on("data", (chunk) => { if (error.length < 8_192) error += chunk.toString("utf8"); });
