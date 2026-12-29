@@ -15,7 +15,7 @@ let
 in
 stdenvNoCC.mkDerivation {
   pname = "pi-nono";
-  version = "3.0.0";
+  inherit (builtins.fromJSON (builtins.readFile (source + "/package.json"))) version;
 
   src = source;
 

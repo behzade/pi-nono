@@ -1,25 +1,15 @@
 import { createHash } from "node:crypto";
 import { accessSync, constants, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
-const NATIVE_VERSION = "3.0.0";
 const require = createRequire(import.meta.url);
+const SYSTEM_BUBBLEWRAP = ["/usr/bin/bwrap", "/bin/bwrap", "/run/current-system/sw/bin/bwrap"];
 
-interface NativePackage {
-	name: string;
-	nonoPath: string;
-}
-
-const NATIVE_PACKAGES: Record<string, NativePackage> = {
-	"darwin:arm64": {
-		name: "pi-nono-darwin-arm64",
-		nonoPath: "bin/nono",
-	},
-	"linux:x64": {
-		name: "pi-nono-linux-x64",
-		nonoPath: "bin/nono",
-	},
+const NONO_BIN = "bin/nono";
+const NATIVE_PACKAGES: Record<string, string> = {
+	"darwin:arm64": "pi-nono-darwin-arm64",
+	"linux:x64": "pi-nono-linux-x64",
 };
 
 type ResolveManifest = (specifier: string) => string;
@@ -30,45 +20,54 @@ export interface PackagedExecutables {
 	packageName: string;
 }
 
-/** Resolves fixed nono from the platform package and Linux Bubblewrap from PATH. */
+/** Resolve the pinned npm binary and the system's Linux Bubblewrap. */
 export function resolvePackagedExecutables(
 	platform = process.platform,
 	arch = process.arch,
 	resolveManifest: ResolveManifest = (specifier) => require.resolve(specifier),
-	pathValue = process.env.PATH,
+	bubblewrapPaths: readonly string[] = SYSTEM_BUBBLEWRAP,
 ): PackagedExecutables {
-	const selected = NATIVE_PACKAGES[`${platform}:${arch}`];
-	if (!selected) {
+	const packageName = NATIVE_PACKAGES[`${platform}:${arch}`];
+	if (!packageName) {
 		throw new Error(`pi-nono npm packages do not support ${platform}/${arch}`);
 	}
 
+	const main = parseManifest(resolveManifest("./package.json"));
+	const version = main.version;
+	const expected = main.piNono;
+	if (main.name !== "pi-nono" || typeof version !== "string" || typeof expected?.version !== "string") {
+		throw new Error("pi-nono main package is missing its native release pin");
+	}
+	const checksum = expected.sha256?.[packageName];
 	let manifestPath: string;
 	try {
-		manifestPath = realpathSync(resolveManifest(`${selected.name}/package.json`));
+		manifestPath = realpathSync(resolveManifest(`${packageName}/package.json`));
 	} catch (error) {
 		throw new Error(
-			`pi-nono native package ${selected.name}@${NATIVE_VERSION} is missing`,
+			`pi-nono native package ${packageName}@${version} is missing`,
 			{ cause: error },
 		);
 	}
 	const manifest = parseManifest(manifestPath);
-	if (manifest.name !== selected.name || manifest.version !== NATIVE_VERSION) {
+	if (manifest.name !== packageName || manifest.version !== version) {
 		throw new Error(
-			`pi-nono native package must be ${selected.name}@${NATIVE_VERSION}; found ${stringField(manifest.name)}@${stringField(manifest.version)}`,
+			`pi-nono native package must be ${packageName}@${version}; found ${stringField(manifest.name)}@${stringField(manifest.version)}`,
 		);
 	}
+	const nono = manifest.piNono?.nono;
 	if (
 		!arrayField(manifest.os).includes(platform) ||
 		!arrayField(manifest.cpu).includes(arch) ||
-		manifest.piNono?.nono?.path !== selected.nonoPath
+		nono?.path !== NONO_BIN ||
+		nono.version !== expected.version ||
+		nono.sha256 !== checksum
 	) {
-		throw new Error(`pi-nono native package ${selected.name} has invalid platform or executable metadata`);
+		throw new Error(`pi-nono native package ${packageName} has invalid platform or executable metadata`);
 	}
-	const root = dirname(manifestPath);
 	return {
-		nonoPath: verifiedExecutable(root, selected.nonoPath, manifest.piNono?.nono?.sha256),
-		bwrapPath: resolveSystemBubblewrap(platform, pathValue),
-		packageName: selected.name,
+		nonoPath: verifiedExecutable(dirname(manifestPath), checksum),
+		bwrapPath: resolveSystemBubblewrap(platform, bubblewrapPaths),
+		packageName,
 	};
 }
 
@@ -78,7 +77,9 @@ interface NativeManifest extends Record<string, unknown> {
 	os?: unknown;
 	cpu?: unknown;
 	piNono?: {
-		nono?: { path?: unknown; sha256?: unknown };
+		version?: unknown;
+		sha256?: Record<string, unknown>;
+		nono?: { path?: unknown; sha256?: unknown; version?: unknown };
 	};
 }
 
@@ -94,18 +95,18 @@ function parseManifest(path: string): NativeManifest {
 	}
 }
 
-function verifiedExecutable(root: string, relativePath: string, expectedSha256: unknown): string {
+function verifiedExecutable(root: string, expectedSha256: unknown): string {
 	if (typeof expectedSha256 !== "string" || !/^[a-f0-9]{64}$/.test(expectedSha256)) {
-		throw new Error(`pi-nono native executable ${relativePath} has invalid checksum metadata`);
+		throw new Error(`pi-nono native executable ${NONO_BIN} has invalid checksum metadata`);
 	}
-	const lexicalPath = join(root, relativePath);
+	const lexicalPath = join(root, NONO_BIN);
 	const metadata = lstatSync(lexicalPath);
-	if (!metadata.isFile() || metadata.isSymbolicLink() || (metadata.mode & 0o111) === 0) {
+	if (!metadata.isFile() || (metadata.mode & 0o111) === 0) {
 		throw new Error(`pi-nono native executable must be a regular executable file: ${lexicalPath}`);
 	}
 	const path = realpathSync(lexicalPath);
 	const fromRoot = relative(root, path);
-	if (fromRoot === ".." || fromRoot.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(fromRoot)) {
+	if (fromRoot === ".." || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot)) {
 		throw new Error(`pi-nono native executable escapes its package: ${lexicalPath}`);
 	}
 	const actualSha256 = createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -117,21 +118,21 @@ function verifiedExecutable(root: string, relativePath: string, expectedSha256: 
 
 export function resolveSystemBubblewrap(
 	platform = process.platform,
-	pathValue = process.env.PATH,
+	candidates: readonly string[] = SYSTEM_BUBBLEWRAP,
 ): string {
 	if (platform !== "linux") return "";
-	for (const directory of pathValue?.split(delimiter) ?? []) {
-		if (!isAbsolute(directory)) continue;
-		const candidate = join(directory, "bwrap");
+	// This program runs before the sandbox. Never search the project's PATH.
+	for (const candidate of candidates) {
+		if (!isAbsolute(candidate)) continue;
 		try {
 			accessSync(candidate, constants.X_OK);
 			const path = realpathSync(candidate);
 			if (lstatSync(path).isFile()) return path;
 		} catch {
-			// Continue to the next PATH entry.
+			// Try the next system location.
 		}
 	}
-	throw new Error("Bubblewrap is required on Linux but was not found in PATH");
+	throw new Error(`Bubblewrap is required on Linux. Install bwrap at one of ${candidates.join(", ")}`);
 }
 
 function arrayField(value: unknown): string[] {

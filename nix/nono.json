@@ -1,0 +1,20 @@
+{
+  "version": "0.84.0",
+  "licenseSha256": "7310e9389f298b89bb2f90ac4b6081ed5b6a1c4a7b8547df5d52966a57cb0929",
+  "targets": {
+    "aarch64-darwin": {
+      "os": "darwin",
+      "cpu": "arm64",
+      "triple": "aarch64-apple-darwin",
+      "sha256": "7979b3eeb3d3c13338e55ddeb05a2a9208cd637567c4bc16be28c377cdc5527a",
+      "binarySha256": "c3eb6f6bfa12ecc038d5ab6431fc9ddb21ee71bacc877feabba351b6a9fc4b46"
+    },
+    "x86_64-linux": {
+      "os": "linux",
+      "cpu": "x64",
+      "triple": "x86_64-unknown-linux-gnu",
+      "sha256": "2d113ca50d83caf8c8ce3e04a7cc563c5a7e27056f591eaf44dc0d555baf7b85",
+      "binarySha256": "ab4389737bb3998a25bb914b4e38d476c364de40b130eec0fd9cdf9b6874076b"
+    }
+  }
+}

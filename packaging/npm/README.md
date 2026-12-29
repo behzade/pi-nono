@@ -47,8 +47,11 @@ node packaging/npm/build-packages.mjs native \
 # Use --platform linux --arch x64 for Linux.
 ```
 
-Native inputs must be official nono v0.75.0 artifacts. Packaging validates
-version, architecture, checksum, and portable linkage; symlinks and Nix-store
-runtime dependencies are rejected. Linux requires OS-installed Bubblewrap.
-See the [workflow](../../.github/workflows/npm-packages.yml) for pinned downloads
-and installation checks. Review upstream security notes before changing nono.
+The [flake lock](../../flake.lock) pins the nixpkgs build of nono. The flake
+checks that its version matches the [npm release pin](../../nix/nono.json).
+Review upstream release notes and security advisories before updating both.
+Verify the SHA-256 of each official archive, license, and binary shipped on npm.
+`download-nono.sh` checks the archive before extraction. The npm builder
+checks the executable before running it, then checks version and linkage.
+The [workflow](../../.github/workflows/npm-packages.yml) tests the packaged
+sandbox on both platforms. Linux uses system Bubblewrap.

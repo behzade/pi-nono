@@ -1,7 +1,7 @@
 {
   description = "pi-nono native sandbox, approval transport, and background-job extension";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs = { nixpkgs, self, ... }:
     let
@@ -18,7 +18,11 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          nono = pkgs.callPackage ./nix/nono.nix { };
+          release = builtins.fromJSON (builtins.readFile ./nix/nono.json);
+          nono =
+            assert pkgs.lib.assertMsg (pkgs.nono.version == release.version)
+              "Review nono and update the nixpkgs lock and npm release pins together";
+            pkgs.nono;
           piNono = pkgs.callPackage ./nix/pi-nono.nix {
             inherit nono;
           };

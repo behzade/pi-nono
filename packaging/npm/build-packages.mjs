@@ -19,20 +19,11 @@ import { fileURLToPath } from "node:url";
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const sourceRoot = join(repositoryRoot, "extensions", "sandbox");
 const sourceManifest = JSON.parse(readFileSync(join(sourceRoot, "package.json"), "utf8"));
-const nativePackages = {
-	"darwin:arm64": {
-		name: "pi-nono-darwin-arm64",
-		os: "darwin",
-		cpu: "arm64",
-		format: "mach-o-arm64",
-	},
-	"linux:x64": {
-		name: "pi-nono-linux-x64",
-		os: "linux",
-		cpu: "x64",
-		format: "elf-x64",
-	},
-};
+const release = JSON.parse(readFileSync(join(repositoryRoot, "nix/nono.json"), "utf8"));
+const nativePackages = Object.values(release.targets).map((target) => ({
+	...target,
+	name: `${sourceManifest.name}-${target.os}-${target.cpu}`,
+}));
 
 const [action, ...argv] = process.argv.slice(2);
 const options = parseOptions(argv);
@@ -52,10 +43,14 @@ function buildMain(outputRoot) {
 	const manifest = {
 		...sourceManifest,
 		private: false,
+		piNono: {
+			version: release.version,
+			sha256: Object.fromEntries(nativePackages.map(({ name, binarySha256 }) => [name, binarySha256])),
+		},
 		scripts: {},
 		files: ["*.ts", "README.md", "LICENSE"],
 		optionalDependencies: Object.fromEntries(
-			Object.values(nativePackages).map(({ name }) => [name, sourceManifest.version]),
+			nativePackages.map(({ name }) => [name, sourceManifest.version]),
 		),
 	};
 	delete manifest.devDependencies;
@@ -66,18 +61,19 @@ function buildMain(outputRoot) {
 function buildNative(options) {
 	const platform = required(options, "platform");
 	const arch = required(options, "arch");
-	const selected = nativePackages[`${platform}:${arch}`];
+	const selected = nativePackages.find(({ os, cpu }) => os === platform && cpu === arch);
 	if (!selected) fail(`unsupported native package target: ${platform}/${arch}`);
 	const outputRoot = requiredAbsolute(options, "out");
-	const nono = verifiedBinary(requiredAbsolute(options, "nono"), "nono", "0.75.0", selected.format);
-	const nonoLicense = verifiedFile(requiredAbsolute(options, "nono-license"), "nono license");
-	verifyPortableLinkage(nono.path, selected.os);
+	const nono = verifiedBinary(requiredAbsolute(options, "nono"), selected);
+	const license = verifiedFile(requiredAbsolute(options, "nono-license"), release.licenseSha256, "nono license");
+	verifyPortableLinkage(nono.path, platform);
 
 	const output = resetPackageDirectory(outputRoot, selected.name);
 	mkdirSync(join(output, "bin"));
 	mkdirSync(join(output, "LICENSES"));
-	copyExecutable(nono.path, join(output, "bin", "nono"));
-	copyFileSync(nonoLicense, join(output, "LICENSES", "NONO-APACHE-2.0.txt"));
+	writeFileSync(join(output, "bin", "nono"), nono.bytes);
+	chmodSync(join(output, "bin", "nono"), 0o755);
+	writeFileSync(join(output, "LICENSES", "NONO-APACHE-2.0.txt"), license.bytes);
 	writeFileSync(join(output, "README.md"), nativeReadme(selected));
 	writeJson(join(output, "package.json"), {
 		name: selected.name,
@@ -92,30 +88,35 @@ function buildNative(options) {
 		publishConfig: { access: "public", tag: "next" },
 		scripts: {},
 		piNono: {
-			nono: { version: "0.75.0", sha256: nono.sha256, path: "bin/nono" },
+			nono: { version: release.version, sha256: selected.binarySha256, path: "bin/nono" },
 		},
 	});
 	process.stdout.write(`${output}\n`);
 }
 
-function verifiedBinary(path, name, version, format) {
+function verifiedFile(path, expected, label) {
 	const metadata = lstatSync(path);
-	if (!metadata.isFile() || metadata.isSymbolicLink() || (metadata.mode & 0o111) === 0) {
-		fail(`${name} must be a regular executable file: ${path}`);
-	}
+	if (!metadata.isFile() || !metadata.size) fail(`${label} must be a non-empty regular file: ${path}`);
 	const realPath = realpathSync(path);
 	const bytes = readFileSync(realPath);
-	assertBinaryFormat(bytes, format, name);
+	if (createHash("sha256").update(bytes).digest("hex") !== expected) fail(`${label} checksum mismatch`);
+	return { path: realPath, bytes, mode: metadata.mode };
+}
+
+function verifiedBinary(path, { os, binarySha256 }) {
+	const binary = verifiedFile(path, binarySha256, "nono executable");
+	if ((binary.mode & 0o111) === 0) fail(`nono must be executable: ${path}`);
+	assertBinaryFormat(binary.bytes, os);
 	let output;
 	try {
-		output = execFileSync(realPath, ["--version"], { encoding: "utf8", timeout: 10_000 }).trim();
+		output = execFileSync(binary.path, ["--version"], { encoding: "utf8", timeout: 10_000 }).trim();
 	} catch (error) {
-		fail(`${name} --version failed: ${error instanceof Error ? error.message : error}`);
+		fail(`nono --version failed: ${error instanceof Error ? error.message : error}`);
 	}
-	if (!new RegExp(`(?:^|[^0-9])${version.replaceAll(".", "\\.")}(?:[^0-9]|$)`).test(output)) {
-		fail(`${name} must report version ${version}; got ${JSON.stringify(output)}`);
+	if (output !== `nono ${release.version}`) {
+		fail(`nono must report version ${release.version}; got ${JSON.stringify(output)}`);
 	}
-	return { name, path: realPath, bytes, sha256: sha256(bytes) };
+	return binary;
 }
 
 function verifyPortableLinkage(path, platform) {
@@ -136,10 +137,10 @@ function verifyPortableLinkage(path, platform) {
 	if (unsupported.length > 0) fail(`nono has unsupported runtime dependencies: ${unsupported.join(", ")}`);
 }
 
-function assertBinaryFormat(bytes, format, name) {
-	if (format === "mach-o-arm64") {
+function assertBinaryFormat(bytes, platform) {
+	if (platform === "darwin") {
 		if (bytes.length < 8 || bytes.readUInt32LE(0) !== 0xfeedfacf || bytes.readUInt32LE(4) !== 0x0100000c) {
-			fail(`${name} must be a 64-bit ARM Mach-O executable`);
+			fail("nono must be a 64-bit ARM Mach-O executable");
 		}
 		return;
 	}
@@ -148,14 +149,8 @@ function assertBinaryFormat(bytes, format, name) {
 		bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46 ||
 		bytes[4] !== 2 || bytes[5] !== 1 || bytes.readUInt16LE(18) !== 62
 	) {
-		fail(`${name} must be a 64-bit x86 ELF executable`);
+		fail("nono must be a 64-bit x86 ELF executable");
 	}
-}
-
-function verifiedFile(path, label) {
-	const metadata = lstatSync(path);
-	if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size === 0) fail(`${label} must be a non-empty regular file`);
-	return realpathSync(path);
 }
 
 function resetPackageDirectory(outputRoot, packageName) {
@@ -165,11 +160,6 @@ function resetPackageDirectory(outputRoot, packageName) {
 	rmSync(output, { recursive: true, force: true });
 	mkdirSync(output);
 	return output;
-}
-
-function copyExecutable(source, destination) {
-	copyFileSync(source, destination);
-	chmodSync(destination, 0o755);
 }
 
 function nativeReadme(selected) {
@@ -201,10 +191,6 @@ function requiredAbsolute(options, name) {
 
 function writeJson(path, value) {
 	writeFileSync(path, `${JSON.stringify(value, null, "\t")}\n`);
-}
-
-function sha256(bytes) {
-	return createHash("sha256").update(bytes).digest("hex");
 }
 
 function fail(message) {
