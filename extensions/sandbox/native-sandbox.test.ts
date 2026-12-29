@@ -118,7 +118,7 @@ test("native sandbox enforces glob access and independent Git approvals", native
 	});
 	for (const dir of [
 		"docs", ".git", "one/.git", "two/.git", "one/.github", "linked", "metadata", "folder1",
-		"folderبب", "folderبب/folder2", "folderبب/folder字字",
+		"folderبب", "folderبب/folder2", "folderبب/[id]/folder字字",
 	]) {
 		mkdirSync(join(cwd, dir), { recursive: true });
 		writeFileSync(join(cwd, dir, "fixture"), "sample");
@@ -144,7 +144,7 @@ test("native sandbox enforces glob access and independent Git approvals", native
 		echo ok > docs/privateبب.txt
 		echo ok > docs/pairببب.txt
 		echo ok > docs/pair123.txt
-		cat folderبب/fixture folderبب/folder字字/fixture
+		cat folderبب/fixture 'folderبب/[id]/folder字字/fixture'
 		echo ok > folderبب/new
 		echo ok > one/.github/fixture
 	`);

@@ -62,6 +62,7 @@ export function macosDenies(denies: readonly SandboxFilesystemDeny[]) {
 		}
 
 		const root = globRoot(pattern);
+		assertNonoPath(root, "tree");
 		const suffix = pattern.slice(root.length).replace(/^\//, "");
 		const resolved = canonicalize(root);
 		assertNonoPath(resolved, "tree");
@@ -125,8 +126,8 @@ function subpath(path: string): string {
 }
 
 function globFilter(root: string, suffix: string): string {
-	assertNonoPath(root, "tree");
-	// Use a normal string. A quote in a filename terminates a raw #"..." regex.
+	// A matched directory is a literal regex prefix, even if it contains
+	// brackets. Use a normal string so a quote cannot end a raw #"..." regex.
 	const source = regexLiteral(join(root, "/")) + globSource(suffix, SEATBELT_CHARACTER);
 	return "(regex " + JSON.stringify("^" + source + "(/.*)?$") + ")";
 }
