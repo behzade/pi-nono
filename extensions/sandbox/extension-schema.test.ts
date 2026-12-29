@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -51,6 +51,12 @@ async function startSandbox(t: TestContext, mode: "disabled" | "full" | "sandbox
 		execute: (name: string, params: unknown, id = name) =>
 			tools.get(name)!.execute(id, params, undefined, undefined, ctx),
 		prompts: () => ctx.ui.select.mock.callCount(),
+		onNextPrompt(scope: "session" | "project", action: () => void) {
+			ctx.ui.select.mock.mockImplementationOnce(async (_title, labels) => {
+				action();
+				return labels[scope === "session" ? 0 : 1];
+			});
+		},
 		async changeMode(request: object, idle: boolean) {
 			await commands.get("sandbox-mode")!.handler(JSON.stringify(request), { ...ctx, isIdle: () => idle });
 			return JSON.parse(statuses.get(SANDBOX_MODE_STATUS_KEY) ?? "null");
@@ -124,14 +130,15 @@ test("packaged Pi tools share Git approvals and never retry a denied command", {
 		filesystem: { denyWrite: ["one/.git/config", "**/*.locked"], denyRead: ["private?.txt"] },
 	}));
 
-	const { execute, toolCall, prompts } = await startSandbox(t, "sandboxed");
+	const { execute, toolCall, prompts, onNextPrompt } = await startSandbox(t, "sandboxed");
 	const blocked = async (path: string, tool = "write") => Boolean((await toolCall(tool, path))?.block);
-	const request = (path: string) => execute("request_access", {
-		reason: "test", rights: [{ kind: "filesystem", path, scope: "tree", access: "write" }],
+	const request = (...paths: string[]) => execute("request_access", {
+		reason: "test", rights: paths.map((path) => ({ kind: "filesystem", path, scope: "tree", access: "write" })),
 	});
 	const run = (id: string, command: string) => execute("bash", { command }, id);
 	assert(await blocked("one/.git/HEAD"));
 	assert(await blocked("metadata/HEAD"));
+	assert.equal((await request("metadata")).details?.granted, false);
 	assert(await blocked("private1.txt", "read"));
 	assert.equal(await blocked("item.locked", "read"), false);
 	assert(await blocked("item.locked"));
@@ -158,4 +165,11 @@ test("packaged Pi tools share Git approvals and never retry a denied command", {
 	assert(await blocked(nested + "/other/.git/HEAD"));
 	await run("nested", `echo approved > ${nested}/HEAD && ! (echo bad > ${nested}/other/.git/HEAD)`);
 	assert.equal(readFileSync(nested + "/HEAD", "utf8"), "approved\n");
+	mkdirSync("ordinary");
+	for (const [scope, target] of [["session", "two/.git"], ["project", "ordinary"]] as const) {
+		onNextPrompt(scope, () => symlinkSync(target, ".env"));
+		assert.equal((await request("two/.git", "ordinary")).details?.granted, false);
+		unlinkSync(".env");
+		assert(await blocked("two/.git/HEAD"));
+	}
 });

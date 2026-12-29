@@ -14,6 +14,7 @@ import {
 	replacePolicySource,
 } from "./policy-storage.ts";
 import type { NativeSandboxConfig } from "./sandbox-config.ts";
+import type { LinkedDenyCheck } from "./sandbox-policy.ts";
 import { canonicalize } from "./io-permissions.ts";
 import {
 	activateSessionPolicy,
@@ -50,6 +51,7 @@ export function loadSessionPolicy(
 	identity: SessionPolicyIdentity,
 	globalConfig: NativeSandboxConfig,
 	configRoot = piNonoConfigRoot(),
+	linked?: LinkedDenyCheck,
 ): ActiveProjectPolicy {
 	let sourceText: string | null = null;
 	try {
@@ -69,7 +71,7 @@ export function loadSessionPolicy(
 		) {
 			throw new Error("Session sandbox policy identity does not match the active Pi session");
 		}
-		return activateStoredSessionPolicy(record.policy, expected.cwd, globalConfig, sourceText);
+		return activateStoredSessionPolicy(record.policy, expected.cwd, globalConfig, sourceText, linked);
 	} catch (error) {
 		const active = activateSessionPolicy(EMPTY_PROJECT_POLICY, identity.cwd, globalConfig, sourceText);
 		active.inactive.push(`Session grants ignored: ${errorMessage(error)}`);

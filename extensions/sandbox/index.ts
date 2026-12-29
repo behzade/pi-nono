@@ -46,7 +46,7 @@ import { hasFileAccess, isProtectedOrDenied } from "./io-policy.ts";
 import { createNativeSandboxOps } from "./native-sandbox-ops.ts";
 import {
 	hostBash,
-	isLinkedDenyTarget,
+	linkedDenyCheck,
 	type SandboxSourceEnvironment,
 } from "./sandbox-policy.ts";
 import {
@@ -238,7 +238,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("tool_call", async (event, ctx) => {
+	pi.on("tool_call", (event, ctx) => {
 		const status = runtimeStatus();
 		if (status.kind === "disabled") return;
 		if (!["read", "write", "edit", "grep", "find", "ls"].includes(event.toolName)) return;
@@ -261,15 +261,7 @@ export default function (pi: ExtensionAPI) {
 		if (!lexicalPath) return { block: true, reason: "File path is missing" };
 		const path = canonicalize(lexicalPath);
 		const access = event.toolName === "write" || event.toolName === "edit" ? "write" : "read";
-		let captured: CapturedAccessPolicy;
-		try {
-			captured = await sandbox.runPromise(
-				SandboxRuntime.use((runtime) => runtime.captureAccess),
-			);
-		} catch (error) {
-			return { block: true, reason: errorMessage(error) };
-		}
-		const config = captured.policy.config;
+		const config = status.config;
 		if (filesystemAccessMode(config) === "read-only" && access === "write") {
 			return {
 				block: true,
@@ -285,20 +277,22 @@ export default function (pi: ExtensionAPI) {
 		if (gitRoot && isControlRootSymlink(gitRoot)) {
 			return { block: true, reason: `Writes to a symlinked control folder cannot be granted: ${gitRoot}` };
 		}
-		const fileRights = captured.revalidatePermissions();
-		const allowed = gitRoot
-			? fileRights.some((permission) =>
-				permission.kind === access && permission.directory && lexicalControlKey(permission.path) === lexicalControlKey(gitRoot))
-			: hasFileAccess(path, access, fileRights, config, ctx.cwd);
-		if (!allowed) {
-			return {
-				block: true,
-				reason: `Sandbox policy denied ${access} access to ${gitRoot ?? path}. Use request_access for the smallest file or tree right, then explicitly retry the file tool.`,
-			};
-		}
 		try {
-			if (isLinkedDenyTarget(path, access, config, ctx.cwd)) {
+			// Refresh the grants and check the requested file in one synchronous snapshot.
+			const linked = linkedDenyCheck(config, ctx.cwd);
+			const fileRights = activeAccess().synchronize(linked).filesystem;
+			if (linked(path, access)) {
 				return { block: true, reason: `Sandbox policy denies ${access} to the target of a protected link: ${path}` };
+			}
+			const allowed = gitRoot
+				? fileRights.some((permission) =>
+					permission.kind === access && permission.directory && lexicalControlKey(permission.path) === lexicalControlKey(gitRoot))
+				: hasFileAccess(path, access, fileRights, config, ctx.cwd);
+			if (!allowed) {
+				return {
+					block: true,
+					reason: `Sandbox policy denied ${access} access to ${gitRoot ?? path}. Use request_access for the smallest file or tree right, then explicitly retry the file tool.`,
+				};
 			}
 		} catch (error) {
 			return { block: true, reason: errorMessage(error) };

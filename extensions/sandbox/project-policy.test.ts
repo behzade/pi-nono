@@ -13,7 +13,6 @@ import {
 	addProjectAccess,
 	addSessionAccess,
 	loadProjectPolicy,
-	loadProjectPolicyForUpdate,
 	mergeAccessPolicies,
 	projectPolicyPath,
 	sameProjectPolicy,
@@ -148,6 +147,27 @@ test("machine denies and protected control paths take precedence", () => {
 	}, cwd, machine), /protected or machine-denied/);
 });
 
+test("linked denies reject new and redundant grants and deactivate only affected stored rights", () => {
+	assert.equal(homedir(), join(tmpdir(), "..", "home"), "requires test-setup.ts");
+	const cwd = workspace();
+	const external = mkdtempSync(join(homedir(), "git-data-"));
+	mkdirSync(join(cwd, "repo"));
+	mkdirSync(join(cwd, "metadata"));
+	symlinkSync(external, join(cwd, "repo/.git"));
+	symlinkSync("metadata", join(cwd, ".env"));
+	const externalWrite = { kind: "filesystem", path: external, scope: "tree", access: "write" } as const;
+	const localRead = { ...externalWrite, path: "metadata", access: "read" } as const;
+	for (const add of [addProjectAccess, addSessionAccess]) {
+		for (const right of [externalWrite, localRead]) {
+			assert.throws(() => add(basePolicy(), [right], cwd, machine), /protected link/);
+		}
+	}
+	const read = { ...externalWrite, access: "read" } as const;
+	const active = activateStoredSessionPolicy({ version: 1, rights: [externalWrite, localRead, read] }, cwd, machine);
+	assert.deepEqual(active.policy.rights, [read]);
+	assert.equal(active.inactive.length, 2);
+});
+
 test("shell configuration cannot be granted or reported as already active", () => {
 	assert.equal(homedir(), join(tmpdir(), "..", "home"), "requires test-setup.ts");
 	const cwd = workspace();
@@ -246,7 +266,7 @@ test("an approved update can repair a corrupt optional project-grants file", () 
 	saveProjectPolicy(cwd, basePolicy());
 	const path = projectPolicyPath(cwd);
 	writeFileSync(path, "{broken\n");
-	const loaded = loadProjectPolicyForUpdate(cwd, machine);
+	const loaded = loadProjectPolicy(cwd, machine);
 	assert.equal(loaded.sourceText, "{broken\n");
 	assert(loaded.inactive.some((entry) => /Project grants ignored/.test(entry)));
 	const repaired = saveProjectPolicy(cwd, basePolicy(), loaded.sourceText);
@@ -360,7 +380,7 @@ test("policy updates reject edits made during approval", () => {
 		rights: [{ kind: "network_endpoint", host: "localhost", port: 3000 }],
 	};
 	const changedSource = saveProjectPolicy(cwd, changed, initial);
-	const current = loadProjectPolicyForUpdate(cwd, machine);
+	const current = loadProjectPolicy(cwd, machine);
 	assert.equal(current.sourceText, changedSource);
 	writeFileSync(projectPolicyPath(cwd), `${changedSource}\n`);
 	assert.throws(

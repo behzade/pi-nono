@@ -4,11 +4,11 @@ import {
 	activateStoredSessionPolicy,
 	EMPTY_PROJECT_POLICY,
 	loadProjectPolicy,
-	loadProjectPolicyForUpdate,
 	mergeAccessPolicies,
 	type ActiveProjectPolicy,
 } from "./project-policy.ts";
 import type { NativeSandboxConfig } from "./sandbox-config.ts";
+import { linkedDenyCheck, type LinkedDenyCheck } from "./sandbox-policy.ts";
 import {
 	loadSessionPolicy,
 	type SessionPolicyIdentity,
@@ -33,45 +33,50 @@ export class ActiveAccessPolicy {
 		this.sessionIdentity = sessionIdentity;
 
 		const empty = () => activateProjectPolicy(EMPTY_PROJECT_POLICY, cwd, machineConfig);
-		this.project = trusted ? loadProjectPolicy(cwd, machineConfig) : empty();
+		const linked = linkedDenyCheck(machineConfig, cwd);
+		this.project = trusted ? loadProjectPolicy(cwd, machineConfig, linked) : empty();
 		this.session = trusted && sessionIdentity
-			? loadSessionPolicy(sessionIdentity, machineConfig)
+			? loadSessionPolicy(sessionIdentity, machineConfig, undefined, linked)
 			: empty();
-		this.effective = this.#combinedPolicy();
+		this.effective = this.#combinedPolicy(this.project, this.session, linked);
 	}
 
-	synchronize(): ActiveProjectPolicy {
-		if (!this.trusted) return this.revalidate();
-		const project = loadProjectPolicyForUpdate(this.cwd, this.machineConfig);
+	synchronize(linked = linkedDenyCheck(this.machineConfig, this.cwd)): ActiveProjectPolicy {
+		if (!this.trusted) return this.revalidate(this.effective, linked);
+		const project = loadProjectPolicy(this.cwd, this.machineConfig, linked);
 		const session = this.sessionIdentity
-			? loadSessionPolicy(this.sessionIdentity, this.machineConfig)
-			: this.revalidate(this.session);
-		return this.replace(project, session);
+			? loadSessionPolicy(this.sessionIdentity, this.machineConfig, undefined, linked)
+			: this.revalidate(this.session, linked);
+		return this.replace(project, session, linked);
 	}
 
-	replace(project: ActiveProjectPolicy, session: ActiveProjectPolicy): ActiveProjectPolicy {
+	replace(project: ActiveProjectPolicy, session: ActiveProjectPolicy, linked?: LinkedDenyCheck): ActiveProjectPolicy {
+		const effective = this.#combinedPolicy(project, session, linked);
 		this.project = project;
 		this.session = session;
-		this.effective = this.#combinedPolicy();
-		return this.effective;
-	}
-
-	#combinedPolicy(): ActiveProjectPolicy {
-		const effective = activateSessionPolicy(
-			mergeAccessPolicies(this.project.policy, this.session.policy),
-			this.cwd,
-			this.machineConfig,
-		);
-		effective.inactive.push(...this.project.inactive, ...this.session.inactive);
+		this.effective = effective;
 		return effective;
 	}
 
-	revalidate(policy: ActiveProjectPolicy = this.effective): ActiveProjectPolicy {
+	#combinedPolicy(project: ActiveProjectPolicy, session: ActiveProjectPolicy, linked?: LinkedDenyCheck): ActiveProjectPolicy {
+		const effective = activateSessionPolicy(
+			mergeAccessPolicies(project.policy, session.policy),
+			this.cwd,
+			this.machineConfig,
+			null,
+			linked,
+		);
+		effective.inactive.push(...project.inactive, ...session.inactive);
+		return effective;
+	}
+
+	revalidate(policy: ActiveProjectPolicy = this.effective, linked?: LinkedDenyCheck): ActiveProjectPolicy {
 		return activateStoredSessionPolicy(
 			policy.policy,
 			this.cwd,
 			this.machineConfig,
 			policy.sourceText,
+			linked,
 		);
 	}
 }

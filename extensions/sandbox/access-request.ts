@@ -7,22 +7,38 @@ import {
 	activateSessionPolicy,
 	addProjectAccess,
 	addSessionAccess,
-	loadProjectPolicyForUpdate,
 	mergeAccessPolicies,
 	projectPolicyPath,
 	requestsRequireSessionScope,
 	sameProjectPolicy,
 	sandboxPolicySummary,
 	saveProjectPolicy,
-	type ActiveProjectPolicy,
 	type ProjectAccessRequest,
 } from "./project-policy.ts";
+import { linkedDenyCheck, type LinkedDenyCheck } from "./sandbox-policy.ts";
 import {
-	loadSessionPolicy,
 	saveSessionPolicy,
 	sessionPolicyPath,
 } from "./session-policy-store.ts";
 import { RequestAccessParams } from "./tool-schemas.ts";
+
+function proposedAccess(access: ActiveAccessPolicy, requests: readonly ProjectAccessRequest[], linked: LinkedDenyCheck) {
+	const { cwd, machineConfig, effective } = access;
+	const combined = addSessionAccess(effective.policy, requests, cwd, machineConfig, linked);
+	const additions = accessPolicyAdditions(effective.policy, combined.policy);
+	const session = activateSessionPolicy(
+		mergeAccessPolicies(access.session.policy, additions),
+		cwd, machineConfig, access.session.sourceText, linked,
+	);
+	const project = requestsRequireSessionScope(requests, cwd)
+		? undefined
+		: addProjectAccess(access.project.policy, requests, cwd, machineConfig, linked);
+	return {
+		session, project,
+		sessionChanged: additions.rights.length > 0,
+		displayed: project ? accessPolicyAdditions(access.project.policy, project.policy) : additions,
+	};
+}
 
 export function registerAccessRequest(
 	pi: ExtensionAPI,
@@ -47,68 +63,33 @@ export function registerAccessRequest(
 			if (!ctx.isProjectTrusted()) {
 				return accessError("Sandbox access can be changed only for a trusted project.", "project-untrusted");
 			}
+			const linked = linkedDenyCheck(access.machineConfig, access.cwd);
 			try {
-				access.synchronize();
+				access.synchronize(linked);
 			} catch (error) {
 				return accessError(errorMessage(error), "invalid-policy");
 			}
 
-			const diskProject = access.project;
-			const diskSession = access.session;
-			const effective = access.effective;
-			let projectCandidate: ActiveProjectPolicy | undefined;
-			let sessionCandidate: ActiveProjectPolicy;
-			let effectiveCandidate: ActiveProjectPolicy;
-			const requests = params.rights as ProjectAccessRequest[];
+			const requests = structuredClone(params.rights) as ProjectAccessRequest[];
+			let proposed: ReturnType<typeof proposedAccess>;
 			try {
-				effectiveCandidate = addSessionAccess(
-					effective.policy,
-					requests,
-					ctx.cwd,
-					access.machineConfig,
-				);
-				if (!requestsRequireSessionScope(requests, ctx.cwd)) {
-					projectCandidate = addProjectAccess(
-						diskProject.policy,
-						requests,
-						ctx.cwd,
-						access.machineConfig,
-					);
-				}
-				sessionCandidate = activateSessionPolicy(
-					mergeAccessPolicies(
-						diskSession.policy,
-						accessPolicyAdditions(effective.policy, effectiveCandidate.policy),
-					),
-					ctx.cwd,
-					access.machineConfig,
-					diskSession.sourceText,
-				);
+				proposed = proposedAccess(access, requests, linked);
 			} catch (error) {
 				return accessError(errorMessage(error), "invalid-request");
 			}
-			if (
-				sameProjectPolicy(effectiveCandidate.policy, effective.policy) &&
-				(!projectCandidate || sameProjectPolicy(projectCandidate.policy, diskProject.policy))
-			) {
+			if (!proposed.sessionChanged && !proposed.displayed.rights.length) {
 				return {
 					content: [{ type: "text", text: "All requested rights are already active. No command was retried." }],
 					details: { granted: true, existing: true, commandRetried: false },
 				};
 			}
 
-			const sessionChanged = !sameProjectPolicy(sessionCandidate.policy, diskSession.policy);
 			const sessionTarget = access.sessionIdentity
 				? sessionPolicyPath(access.sessionIdentity)
 				: "the current ephemeral Pi session";
-			// Both choices grant the same request at different lifetimes. Render the
-			// validated additions once instead of repeating session and project JSON.
-			const displayedAdditions = projectCandidate
-				? accessPolicyAdditions(diskProject.policy, projectCandidate.policy)
-				: accessPolicyAdditions(effective.policy, effectiveCandidate.policy);
-			const diff = sandboxPolicySummary(displayedAdditions);
-			const projectSourceSnapshot = diskProject.sourceText;
-			const sessionSourceSnapshot = diskSession.sourceText;
+			const diff = sandboxPolicySummary(proposed.displayed);
+			const projectSourceSnapshot = access.project.sourceText;
+			const sessionSourceSnapshot = access.session.sourceText;
 			pi.events.emit("approval:requested", {
 				kind: "io-permission",
 				title: "Grant sandbox rights",
@@ -125,14 +106,14 @@ export function registerAccessRequest(
 				message: `${diff}\n\nReason: ${params.reason}`,
 				source: "tool_call",
 				surface: "project_policy",
-				value: projectCandidate
+				value: proposed.project
 					? access.sessionIdentity
 						? `${sessionTarget} or ${projectPolicyPath(ctx.cwd)}`
 						: projectPolicyPath(ctx.cwd)
 					: sessionTarget,
 				choices: [
-					...(sessionChanged ? [{ id: "session", label: access.sessionIdentity ? "Allow for this Pi session" : "Allow until this ephemeral session exits" }] : []),
-					...(projectCandidate ? [{ id: "project", label: "Add to project policy" }] : []),
+					...(proposed.sessionChanged ? [{ id: "session", label: access.sessionIdentity ? "Allow for this Pi session" : "Allow until this ephemeral session exits" }] : []),
+					...(proposed.project ? [{ id: "project", label: "Add to project policy" }] : []),
 					{ id: "deny", label: "Deny" },
 				],
 				signal,
@@ -151,39 +132,46 @@ export function registerAccessRequest(
 				return accessError(result.unavailableReason ?? "Sandbox access denied.", "denied");
 			}
 
+			const scope = result.choiceId;
 			try {
-				const freshProject = loadProjectPolicyForUpdate(ctx.cwd, access.machineConfig);
-				const freshSession = access.sessionIdentity
-					? loadSessionPolicy(access.sessionIdentity, access.machineConfig)
-					: access.session;
-				if (freshProject.sourceText !== projectSourceSnapshot || freshSession.sourceText !== sessionSourceSnapshot) {
+				if (getAccess() !== access || !ctx.isProjectTrusted() || ctx.cwd !== access.cwd) {
+					throw new Error("Sandbox session changed while request_access was awaiting approval");
+				}
+				const fresh = linkedDenyCheck(access.machineConfig, access.cwd);
+				access.synchronize(fresh);
+				if (access.project.sourceText !== projectSourceSnapshot || access.session.sourceText !== sessionSourceSnapshot) {
 					throw new Error("Sandbox access policy changed while request_access was awaiting approval");
 				}
-				if (result.choiceId === "project") {
-					if (!projectCandidate) throw new Error("Host-specific filesystem paths can be approved only for this Pi session");
-					projectCandidate.sourceText = saveProjectPolicy(ctx.cwd, projectCandidate.policy, projectSourceSnapshot);
-					access.replace(projectCandidate, freshSession);
+				// A link can change while the prompt is open, even for a request
+				// already covered by the base policy. Recheck the whole request.
+				const approved = proposed[scope];
+				const candidate = proposedAccess(access, requests, fresh)[scope];
+				if (!approved || !candidate || !sameProjectPolicy(approved.policy, candidate.policy)) {
+					throw new Error("Requested sandbox rights changed while awaiting approval");
+				}
+				if (scope === "project") {
+					candidate.sourceText = saveProjectPolicy(ctx.cwd, candidate.policy, projectSourceSnapshot);
+					access.replace(candidate, access.session, fresh);
 				} else {
 					if (access.sessionIdentity) {
-						sessionCandidate.sourceText = saveSessionPolicy(
+						candidate.sourceText = saveSessionPolicy(
 							access.sessionIdentity,
-							sessionCandidate.policy,
+							candidate.policy,
 							sessionSourceSnapshot,
 						);
 					}
-					access.replace(freshProject, sessionCandidate);
+					access.replace(access.project, candidate, fresh);
 				}
 			} catch (error) {
 				return accessError(`Sandbox access was not activated: ${errorMessage(error)}`, "save-failed");
 			}
-			const scope = result.choiceId;
 			const policyPath = scope === "project" ? projectPolicyPath(ctx.cwd) : sessionTarget;
 			return {
 				content: [{
 					type: "text",
 					text: `Updated and activated ${scope} sandbox rights in ${policyPath}. No command was retried; explicitly rerun it in a later tool call.`,
 				}],
-				details: { granted: true, scope, policyPath, requests: params.rights, commandRetried: false },
+				details: { granted: true, scope, policyPath, requests, commandRetried: false },
 			};
 		},
 	});

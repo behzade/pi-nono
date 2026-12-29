@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from "node:path";
 import { assertNonoPath } from "./filesystem-pattern.ts";
 import { assertLinuxWritableTree } from "./linux-deny-layer.ts";
-import { denyRules } from "./sandbox-policy.ts";
+import { denyRules, linkedDenyCheck, type LinkedDenyCheck } from "./sandbox-policy.ts";
 import type { SandboxFilesystemDeny } from "./sandbox-protocol.ts";
 import {
 	DEFAULT_CONFIG,
@@ -63,27 +63,19 @@ export const EMPTY_PROJECT_POLICY: ProjectSandboxPolicy = { version: 1, rights: 
 export function loadProjectPolicy(
 	cwd: string,
 	globalConfig: NativeSandboxConfig,
+	linked?: LinkedDenyCheck,
 ): ActiveProjectPolicy {
 	try {
 		const source = readProjectPolicySource(cwd);
 		if (source === null) {
 			return activateProjectPolicy(structuredClone(EMPTY_PROJECT_POLICY), cwd, globalConfig);
 		}
-		const active = activateStoredAccessPolicy(source.policy, cwd, globalConfig, source.sourceText, false);
+		const active = activateStoredAccessPolicy(source.policy, cwd, globalConfig, source.sourceText, false, linked);
 		if (source.error) active.inactive.unshift(`Project grants ignored: ${source.error}`);
 		return active;
 	} catch (error) {
 		return inactiveEmptyPolicy(cwd, globalConfig, `Project grants ignored: ${errorMessage(error)}`);
 	}
-}
-
-export function loadProjectPolicyForUpdate(
-	cwd: string,
-	globalConfig: NativeSandboxConfig,
-): ActiveProjectPolicy {
-	// Callers synchronize this fresh project snapshot before preparing an
-	// approval; the conditional save below still rejects edits made meanwhile.
-	return loadProjectPolicy(cwd, globalConfig);
 }
 
 export function activateProjectPolicy(
@@ -92,7 +84,7 @@ export function activateProjectPolicy(
 	globalConfig: NativeSandboxConfig,
 	sourceText: string | null = null,
 ): ActiveProjectPolicy {
-	return activateAccessPolicy(policy, cwd, globalConfig, sourceText, false);
+	return activateNormalizedPolicy(normalizeProjectPolicy(policy), cwd, globalConfig, sourceText);
 }
 
 /** Activates a session/effective policy, which may contain host-specific absolute paths. */
@@ -101,8 +93,9 @@ export function activateSessionPolicy(
 	cwd: string,
 	globalConfig: NativeSandboxConfig,
 	sourceText: string | null = null,
+	linked?: LinkedDenyCheck,
 ): ActiveProjectPolicy {
-	return activateAccessPolicy(policy, cwd, globalConfig, sourceText, true);
+	return activateNormalizedPolicy(normalizeSessionPolicy(policy), cwd, globalConfig, sourceText, linked);
 }
 
 export function activateStoredSessionPolicy(
@@ -110,23 +103,9 @@ export function activateStoredSessionPolicy(
 	cwd: string,
 	globalConfig: NativeSandboxConfig,
 	sourceText: string | null = null,
+	linked?: LinkedDenyCheck,
 ): ActiveProjectPolicy {
-	return activateStoredAccessPolicy(value, cwd, globalConfig, sourceText, true);
-}
-
-function activateAccessPolicy(
-	policy: ProjectSandboxPolicy,
-	cwd: string,
-	globalConfig: NativeSandboxConfig,
-	sourceText: string | null,
-	allowAbsolutePaths: boolean,
-): ActiveProjectPolicy {
-	return activateNormalizedPolicy(
-		normalizeAccessPolicy(policy, allowAbsolutePaths),
-		cwd,
-		globalConfig,
-		sourceText,
-	);
+	return activateStoredAccessPolicy(value, cwd, globalConfig, sourceText, true, linked);
 }
 
 function activateStoredAccessPolicy(
@@ -135,9 +114,10 @@ function activateStoredAccessPolicy(
 	globalConfig: NativeSandboxConfig,
 	sourceText: string | null,
 	allowAbsolutePaths: boolean,
+	linked?: LinkedDenyCheck,
 ): ActiveProjectPolicy {
 	const { policy, inactive } = normalizeStoredPolicy(value, allowAbsolutePaths);
-	return activateNormalizedPolicy(policy, cwd, globalConfig, sourceText, inactive);
+	return activateNormalizedPolicy(policy, cwd, globalConfig, sourceText, linked, inactive);
 }
 
 function activateNormalizedPolicy(
@@ -145,6 +125,7 @@ function activateNormalizedPolicy(
 	cwd: string,
 	config: NativeSandboxConfig,
 	sourceText: string | null,
+	linked = linkedDenyCheck(config, cwd),
 	inactive?: string[],
 ): ActiveProjectPolicy {
 	const activeRights: ProjectAccessRight[] = [];
@@ -162,6 +143,9 @@ function activateNormalizedPolicy(
 				networkHosts.add(right.host);
 			} else {
 				const permission = activateFilesystemRight(right, cwd, config);
+				if (linked(permission.path, right.access)) {
+					throw new Error(`Cannot grant ${right.access} to the target of a protected link: ${right.path}`);
+				}
 				if (process.platform === "linux" && permission.kind === "write" && permission.directory) {
 					linuxDenies ??= denyRules(mergeGlobalConfig(DEFAULT_CONFIG, config), canonicalize(cwd));
 					assertLinuxWritableTree(permission.path, linuxDenies);
@@ -200,8 +184,9 @@ export function addProjectAccess(
 	requests: readonly ProjectAccessRequest[],
 	cwd: string,
 	globalConfig: NativeSandboxConfig,
+	linked?: LinkedDenyCheck,
 ): ActiveProjectPolicy {
-	return addAccess(current, requests, cwd, globalConfig, false);
+	return addAccess(current, requests, cwd, globalConfig, false, linked);
 }
 
 export function addSessionAccess(
@@ -209,8 +194,9 @@ export function addSessionAccess(
 	requests: readonly ProjectAccessRequest[],
 	cwd: string,
 	globalConfig: NativeSandboxConfig,
+	linked?: LinkedDenyCheck,
 ): ActiveProjectPolicy {
-	return addAccess(current, requests, cwd, globalConfig, true);
+	return addAccess(current, requests, cwd, globalConfig, true, linked);
 }
 
 function addAccess(
@@ -219,6 +205,7 @@ function addAccess(
 	cwd: string,
 	globalConfig: NativeSandboxConfig,
 	allowAbsolutePaths: boolean,
+	linked = linkedDenyCheck(globalConfig, cwd),
 ): ActiveProjectPolicy {
 	if (requests.length === 0) throw new Error("request_access needs at least one access request");
 	if (requests.length > 32) throw new Error("request_access accepts at most 32 access requests");
@@ -233,22 +220,18 @@ function addAccess(
 	}
 
 	const currentNormalized = normalizeAccessPolicy(current, allowAbsolutePaths);
-	const currentActive = allowAbsolutePaths
-		? activateSessionPolicy(currentNormalized, cwd, globalConfig)
-		: activateProjectPolicy(currentNormalized, cwd, globalConfig);
+	const currentActive = activateNormalizedPolicy(currentNormalized, cwd, globalConfig, null, linked);
 	const uniqueRequestedRights = [...new Map(
 		requestedRights.map((right) => [rightKey(right), right]),
 	).values()];
 	const netNewRights = uniqueRequestedRights.filter((right) =>
-		!rightAlreadyAllowed(right, currentActive, cwd, globalConfig));
+		!rightAlreadyAllowed(right, currentActive, cwd, globalConfig, linked));
 	assertNoGiantSiblingFileList(netNewRights);
 	const candidate = normalizeAccessPolicy({
 		...currentNormalized,
 		rights: [...currentNormalized.rights, ...netNewRights],
 	}, allowAbsolutePaths);
-	return allowAbsolutePaths
-		? activateSessionPolicy(candidate, cwd, globalConfig)
-		: activateProjectPolicy(candidate, cwd, globalConfig);
+	return activateNormalizedPolicy(candidate, cwd, globalConfig, null, linked);
 }
 
 function rightAlreadyAllowed(
@@ -256,6 +239,7 @@ function rightAlreadyAllowed(
 	active: ActiveProjectPolicy,
 	cwd: string,
 	config: NativeSandboxConfig,
+	linked: LinkedDenyCheck,
 ): boolean {
 	if (request.kind === "network_host") {
 		return networkAccessMode(config) === "full" ||
@@ -269,7 +253,7 @@ function rightAlreadyAllowed(
 	if (filesystemAccessMode(config) === "full") return true;
 	const lexical = expandPortablePath(request.path, cwd);
 	const actual = canonicalize(lexical);
-	if (isProtectedOrDenied(lexical, request.access, config, cwd)) return false;
+	if (isProtectedOrDenied(lexical, request.access, config, cwd) || linked(actual, request.access)) return false;
 	if (request.access === "write" && projectControlRoot(lexical, cwd)) return false;
 	// A grant for an ancestor never includes a repository's control directory.
 	if (request.access === "write" && gitControlRoot(lexical, cwd)) {
