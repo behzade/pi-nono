@@ -97,7 +97,10 @@ test("native sandbox enforces glob access and independent Git approvals", native
 			denyWrite: ["**/*.locked", "docs/data?.txt", "one/.git/config"],
 		} },
 	});
-	for (const dir of ["docs", ".git", "one/.git", "two/.git", "one/.github", "linked", "metadata", "folder1"]) {
+	for (const dir of [
+		"docs", ".git", "one/.git", "two/.git", "one/.github", "linked", "metadata", "folder1",
+		"folderبب", "folderبب/folder2", "folderبب/folder字字",
+	]) {
 		mkdirSync(join(cwd, dir), { recursive: true });
 		writeFileSync(join(cwd, dir, "fixture"), "sample");
 	}
@@ -114,7 +117,7 @@ test("native sandbox enforces glob access and independent Git approvals", native
 			test "$(cat "$path")" = sample
 			if echo bad >> "$path"; then exit 10; fi
 		done
-		for path in docs/private1.txt docs/privateآ.txt docs/private字.txt docs/private👍.txt docs/pairبب.txt folder1/folderبب; do
+		for path in docs/private1.txt docs/privateآ.txt docs/private字.txt docs/private👍.txt docs/pairبب.txt folder1/folderبب folderبب/folder2/fixture; do
 			if cat "$path"; then exit 11; fi
 			if echo bad >> "$path"; then exit 12; fi
 		done
@@ -122,6 +125,8 @@ test("native sandbox enforces glob access and independent Git approvals", native
 		echo ok > docs/privateبب.txt
 		echo ok > docs/pairببب.txt
 		echo ok > docs/pair123.txt
+		cat folderبب/fixture folderبب/folder字字/fixture
+		echo ok > folderبب/new
 		echo ok > one/.github/fixture
 	`);
 	await run(`
@@ -134,6 +139,7 @@ test("native sandbox enforces glob access and independent Git approvals", native
 		await run(`
 			mkdir future
 			if mkdir future/.git; then exit 14; fi
+			if mkdir folderبب/folder3; then exit 20; fi
 			if echo bad > future/new.locked; then exit 15; fi
 			if echo bad > docs/private2.txt; then exit 16; fi
 			if echo bad > docs/privateé.txt; then exit 17; fi

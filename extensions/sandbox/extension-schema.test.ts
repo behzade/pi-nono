@@ -113,7 +113,9 @@ test("packaged Pi tools share Git approvals and never retry a denied command", {
 	const cwd = mkdtempSync(join(tmpdir(), "pi-approval-"));
 	process.chdir(cwd);
 	t.after(() => process.chdir(previous));
-	for (const dir of ["one/.git", "two/.git", "app/[id]/.git", "linked", "metadata"]) mkdirSync(dir, { recursive: true });
+	for (const dir of ["one/.git/child/.git/other/.git", "two/.git", "app/[id]/.git", "linked", "metadata"]) {
+		mkdirSync(dir, { recursive: true });
+	}
 	symlinkSync("../metadata", "linked/.git");
 	writeFileSync("one/.git/config", "protected");
 	writeFileSync("one/.git/HEAD", "original");
@@ -149,4 +151,11 @@ test("packaged Pi tools share Git approvals and never retry a denied command", {
 	await run("after", "echo approved > one/.git/HEAD && ! (echo bad > one/.git/config)");
 	assert.equal(readFileSync("one/.git/HEAD", "utf8"), "approved\n");
 	assert.equal(readFileSync("one/.git/config", "utf8"), "protected");
+	const nested = "one/.git/child/.git";
+	assert(await blocked(nested + "/HEAD"));
+	assert.equal((await request(nested)).details?.granted, true);
+	assert.equal(await blocked(nested + "/HEAD"), false);
+	assert(await blocked(nested + "/other/.git/HEAD"));
+	await run("nested", `echo approved > ${nested}/HEAD && ! (echo bad > ${nested}/other/.git/HEAD)`);
+	assert.equal(readFileSync(nested + "/HEAD", "utf8"), "approved\n");
 });

@@ -1,5 +1,5 @@
 import { isAbsolute, join } from "node:path";
-import { resolveDenyLink, scanDenyGlobs } from "./deny-scan.ts";
+import { MAX_GLOB_MATCHES, resolveDenyLink, scanDenyGlobs } from "./deny-scan.ts";
 import { assertNonoPath, globRegex, globRoot, globSource, regexLiteral } from "./filesystem-pattern.ts";
 import { canonicalize } from "./io-permissions.ts";
 import type { SandboxFilesystemDeny } from "./sandbox-protocol.ts";
@@ -11,15 +11,34 @@ const SEATBELT_CHARACTER = "[^/][^ -~]*";
 interface MacGlob extends SandboxFilesystemDeny {
 	roots: Set<string>;
 	suffix: string;
-	exact?: RegExp;
 	exceptions: string[];
 }
 
-function scanMatcher(pattern: string): RegExp {
-	// Repeating the byte matcher can cause exponential backtracking in JS.
-	// Collect possible matches in one pass and check the exact name below.
-	if (pattern.includes("??")) return globRegex(pattern.replace(/\?+/g, "?"), { single: "[^/]+" });
-	return globRegex(pattern, { single: SEATBELT_CHARACTER });
+function scanMatcher(glob: MacGlob) {
+	const { pattern, exceptions } = glob;
+	const exact = globRegex(pattern);
+	if (!glob.suffix.includes("?")) return exact;
+	const covered = globRegex(pattern, { descendants: true });
+	// Each extra ? can consume at most one more printable ASCII byte.
+	// Avoid repeating adjacent unbounded byte matchers in JavaScript.
+	const source = pattern.split(/(\?+)/).map((part) => {
+		if (!part.startsWith("?")) return globSource(part);
+		return SEATBELT_CHARACTER + (part.length === 1 ? "" : `(?:[ -.0-~][^ -~]*){0,${part.length - 1}}`);
+	}).join("");
+	const possible = new RegExp("^" + source + "$", "su");
+	return {
+		test(path: string) {
+			if (exact.test(path)) return true;
+			if (!/[^ -~]/u.test(path)) return false;
+			const normalized = path.normalize("NFC");
+			if (exact.test(normalized)) return true;
+			if (possible.test(path) && !covered.test(path) && !covered.test(normalized)) {
+				if (exceptions.length >= MAX_GLOB_MATCHES) throw new Error("Too many Seatbelt exceptions for " + pattern);
+				exceptions.push(exceptSubtree(pattern, path));
+			}
+			return false;
+		},
+	};
 }
 
 /**
@@ -37,7 +56,7 @@ export function macosDenies(denies: readonly SandboxFilesystemDeny[]) {
 		}
 		if (scope !== "glob") {
 			for (const path of [pattern, canonicalize(pattern)]) {
-				rules.add("(deny file-write* " + pathFilter("subpath", path) + ")");
+				denyAccess(rules, access, subpath(path));
 			}
 			continue;
 		}
@@ -50,26 +69,17 @@ export function macosDenies(denies: readonly SandboxFilesystemDeny[]) {
 		globs.push({
 			pattern: canonical, scope, access, approvedGitRoots,
 			roots: new Set([root, resolved]), suffix, exceptions: [],
-			exact: suffix.includes("?") ? globRegex(canonical, { descendants: true }) : undefined,
 		});
 	}
 
 	scanDenyGlobs(globs, (glob, path, source, link) => {
-		// The byte matcher can also match several adjacent non-ASCII characters.
-		// Keep existing near misses accessible without weakening other denies.
-		if (glob.exact && !glob.exact.test(path) && !glob.exact.test(path.normalize("NFC"))) {
-			if (/[^ -~]/u.test(path)) glob.exceptions.push("(require-not " + pathFilter("literal", path) + ")");
-			return;
-		}
 		if (!link) return;
-		denyAccess(rules, glob.access, pathFilter("subpath", resolveDenyLink(path, source)));
-	}, { matcher: scanMatcher, linksOnly: !globs.some((glob) => glob.exact) });
+		denyAccess(rules, glob.access, subpath(resolveDenyLink(path, source)));
+	}, { matcher: scanMatcher, linksOnly: !globs.some((glob) => glob.suffix.includes("?")) });
 
-	for (const { access, roots, suffix, exceptions, approvedGitRoots } of globs) {
+	for (const { access, roots, suffix, pattern, exceptions, approvedGitRoots } of globs) {
 		for (const git of approvedGitRoots ?? []) {
-			exceptions.push("(require-not " + pathFilter("subpath", git) + ")");
-			// A grant never includes another repository nested inside this one.
-			denyAccess(rules, "write", globFilter(git, "**/.git"));
+			exceptions.push(exceptSubtree(pattern, git));
 		}
 		for (const prefix of roots) {
 			let filter = globFilter(prefix, suffix);
@@ -82,6 +92,24 @@ export function macosDenies(denies: readonly SandboxFilesystemDeny[]) {
 	return { deny: [...deny].sort(), rules: [...rules].sort() };
 }
 
+/** Exempt the directory and its contents, but keep matches further down.
+ * A recursive glob can cross the directory boundary at ** or at a slash.
+ * Keep these tests in the same rule so nested exceptions compose. */
+function exceptSubtree(pattern: string, path: string): string {
+	const outside = "(require-not " + subpath(path) + ")";
+	if (!pattern.includes("**")) return outside;
+	const below = new Set<string>();
+	const directory = path + "/";
+	for (const match of pattern.matchAll(/\*\*\/?|\//g)) {
+		const end = match.index + match[0].length;
+		const prefix = globRegex(pattern.slice(0, end));
+		if (prefix.test(directory) || prefix.test(directory.normalize("NFC"))) {
+			below.add(globFilter(path, pattern.slice(match[0] === "/" ? end : match.index)));
+		}
+	}
+	return below.size ? "(require-any " + outside + " " + [...below].join(" ") + ")" : outside;
+}
+
 function denyAccess(rules: Set<string>, access: SandboxFilesystemDeny["access"], filter: string): void {
 	rules.add("(deny file-write* " + filter + ")");
 	if (access !== "write") {
@@ -91,9 +119,9 @@ function denyAccess(rules: Set<string>, access: SandboxFilesystemDeny["access"],
 	}
 }
 
-function pathFilter(kind: "literal" | "subpath", path: string): string {
+function subpath(path: string): string {
 	if (!isAbsolute(path) || /\p{Cc}/u.test(path)) throw new Error("Invalid Seatbelt deny path");
-	return "(" + kind + " " + JSON.stringify(path) + ")";
+	return "(subpath " + JSON.stringify(path) + ")";
 }
 
 function globFilter(root: string, suffix: string): string {

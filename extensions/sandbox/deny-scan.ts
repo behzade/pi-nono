@@ -33,17 +33,16 @@ export function resolveDenyLink(path: string, source: string): string {
 export function scanDenyGlobs<T extends SandboxFilesystemDeny>(
 	denies: readonly T[],
 	visit: (deny: T, path: string, source: string, link: boolean) => void,
-	options: { matcher?: (pattern: string) => RegExp; linksOnly?: boolean } = {},
+	options: { matcher?: (deny: T) => Pick<RegExp, "test">; linksOnly?: boolean } = {},
 ): void {
-	type Rule = { deny: T; matcher: RegExp; count: number };
+	type Rule = { deny: T; matcher: Pick<RegExp, "test">; count: number };
 	const scans = new Map<string, { rules: Rule[]; levels: number }>();
-	const matcher = options.matcher ?? globRegex;
 	for (const deny of denies) {
 		if (deny.scope !== "glob") continue;
 		const root = globRoot(deny.pattern);
 		if (root === "/") throw new Error("Deny glob cannot require a root filesystem scan: " + deny.pattern);
 		const scan = scans.get(root) ?? { rules: [], levels: 0 };
-		scan.rules.push({ deny, matcher: matcher(deny.pattern), count: 0 });
+		scan.rules.push({ deny, matcher: options.matcher?.(deny) ?? globRegex(deny.pattern), count: 0 });
 		// A single-segment glob never needs to open the directories it matches.
 		const suffix = relative(root, deny.pattern);
 		scan.levels = suffix.includes("**") ? Infinity : Math.max(scan.levels, suffix.split("/").length);

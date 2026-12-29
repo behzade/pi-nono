@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,6 +16,7 @@ import {
 import { LINUX_NONO_HOME } from "./linux-deny-layer.ts";
 import { buildSandboxExecRequest } from "./sandbox-policy.ts";
 import { formatDenialSummary, readProxyDenials } from "./denial-summary.ts";
+import { MAX_GLOB_MATCHES } from "./deny-scan.ts";
 
 function request(network: SandboxExecRequest["policy"]["network"]): SandboxExecRequest {
 	return {
@@ -165,6 +167,28 @@ test("macOS broad grants preserve protected descendants and quote write-only den
 	assert.throws(() => buildNonoProfile(value, "darwin"), /glob/);
 	value.policy.base_rights[1].path = "/work/$HOME";
 	assert.throws(() => buildNonoProfile(value, "darwin"), /variable/);
+});
+
+test("macOS counts exact matches against the glob limit", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-glob-limit-"));
+	const value = request({ mode: "blocked" });
+	const profile = (name: string) => {
+		value.policy.denies = [{ scope: "glob", access: "read", pattern: join(root, name) }];
+		return buildNonoProfile(value, "darwin");
+	};
+	const entries = Array.from({ length: MAX_GLOB_MATCHES + 1 }, (_, index) => ({
+		name: "source" + String(index).padStart(4, "0") + ".js",
+		isDirectory: () => false, isSymbolicLink: () => false,
+	}));
+	const mock = t.mock.method(fs, "readdirSync", () => entries);
+	syncBuiltinESMExports();
+	try {
+		assert.doesNotThrow(() => profile("??.js"));
+		assert.throws(() => profile("source????.js"), /Too many matches/);
+	} finally {
+		mock.mock.restore();
+		syncBuiltinESMExports();
+	}
 });
 
 test("proxy hints keep at most three exact blocked hosts and ignore other errors", () => {
