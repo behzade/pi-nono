@@ -14,7 +14,9 @@ export interface IoPermission {
 	path: string;
 	directory: boolean;
 }
-const protectedHomeRoots = [".ssh", ".aws", ".gnupg", ".nono", ".config/pi-nono"];
+
+export const NONO_STATE_DIRS = [".nono", ".local/state/nono", ".config/nono"] as const;
+const protectedHomeRoots = [".ssh", ".aws", ".gnupg", ...NONO_STATE_DIRS, ".config/pi-nono"];
 const protectedSystemRoots = ["/dev"];
 const protectedWriteRoots = [".pi", ".codex"];
 const protectedAuthFiles = [
@@ -23,6 +25,11 @@ const protectedAuthFiles = [
 	".codex/auth.json",
 ];
 const secretNames = [/^\.env(?:\..*)?$/, /\.(?:pem|key)$/];
+
+export function isMissingPath(error: unknown): boolean {
+	return !!error && typeof error === "object" && "code" in error &&
+		(error.code === "ENOENT" || error.code === "ENOTDIR");
+}
 
 export function canonicalize(path: string): string {
 	if (existsSync(path)) return realpathSync.native(path);
@@ -142,6 +149,15 @@ export function isControlRootSymlink(path: string): boolean {
 	} catch {
 		return false;
 	}
+}
+
+// The pinned nono proxy treats these single labels as whole domain groups.
+const NONO_HOST_GROUPS = new Set(["azure", "documentation", "github", "gitlab", "sigstore"]);
+
+export function normalizeAllowedHost(input: string): string {
+	const host = normalizeNetworkHost(input);
+	if (NONO_HOST_GROUPS.has(host)) throw new Error(`${host} names a nono network group. Use an exact hostname`);
+	return host;
 }
 
 export function normalizeNetworkHost(input: string): string {

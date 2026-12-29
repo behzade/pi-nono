@@ -135,3 +135,23 @@ test("path globs match names without widening sibling prefixes", () => {
 	assert.equal(matchesPathRule("**/.env.*", canonicalize("/tmp/project/app/.env.test"), cwd), true);
 	assert.equal(matchesPathRule("/tmp/data", canonicalize("/tmp/database/file"), cwd), false);
 });
+
+test("file tools honor glob denies on parent folders and linked paths", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-glob-"));
+	mkdirSync(join(cwd, "docs"));
+	mkdirSync(join(cwd, "public"));
+	symlinkSync("../public", join(cwd, "docs/private2.txt"));
+	symlinkSync("docs", join(cwd, "alias"));
+	const config = { filesystem: {
+		denyRead: ["docs/private?.txt"],
+		denyWrite: ["*.locked"],
+	} };
+	for (const name of ["docs/private1.txt/child", "docs/private2.txt/child", "alias/private1.txt/child"]) {
+		assert.equal(isDeniedByConfig(join(cwd, name), "read", config, cwd), true, name);
+	}
+	assert.equal(isDeniedByConfig(join(cwd, "docs/private12.txt/child"), "read", config, cwd), false);
+	const locked = join(cwd, "docs/important.locked/child");
+	assert.equal(isDeniedByConfig(locked, "read", config, cwd), false);
+	assert.equal(isDeniedByConfig(locked, "write", config, cwd), true);
+	assert.equal(isDeniedByConfig(join(cwd, "docs/important.locked-ok/child"), "write", config, cwd), false);
+});

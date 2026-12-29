@@ -3,19 +3,18 @@ import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
-	readdirSync,
-	realpathSync,
 	statSync,
 	writeFileSync,
-	type Dirent,
 } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { MAX_GLOB_MATCHES, mergeDenyAccess, resolveDenyLink, scanDenyGlobs } from "./deny-scan.ts";
+import { assertNonoPath, globRoot } from "./filesystem-pattern.ts";
+import { isInside, isMissingPath } from "./io-permissions.ts";
 import type {
 	SandboxExecRequest,
 	SandboxFilesystemDeny,
 } from "./sandbox-protocol.ts";
 
-const MAX_GLOB_MATCHES = 8_192;
 /** Private supervisor state mounted beneath Bubblewrap's synthetic /dev. */
 export const LINUX_NONO_HOME = "/dev/.pi-nono-state";
 
@@ -42,7 +41,7 @@ export function buildLinuxDenyLaunch(
 	privateDirectory: string,
 ): LinuxDenyLaunch {
 	assertRepresentableGrantDenies(request);
-	const denies = concreteDenies(request.policy.denies);
+	const denies = concreteLinuxDenies(request.policy.denies);
 	const nonoHome = join(privateDirectory, "nono-home");
 	mkdirSync(join(nonoHome, ".nono", "sessions"), { recursive: true, mode: 0o700 });
 	const args = [
@@ -62,6 +61,10 @@ export function buildLinuxDenyLaunch(
 		"--bind",
 		nonoHome,
 		LINUX_NONO_HOME,
+		// The host policy root is masked below. Expose only this profile to nono.
+		"--ro-bind",
+		join(privateDirectory, "profile.json"),
+		join(LINUX_NONO_HOME, "profile.json"),
 		"--proc",
 		"/proc",
 	];
@@ -93,162 +96,69 @@ export function buildLinuxDenyLaunch(
 	return { program: bwrapPath, args };
 }
 
-export function concreteLinuxDeniesForTest(
-	denies: readonly SandboxFilesystemDeny[],
-): Array<{ access: string; path: string; directory: boolean }> {
-	return concreteDenies(denies);
-}
-
-function concreteDenies(denies: readonly SandboxFilesystemDeny[]): ConcreteDeny[] {
+export function concreteLinuxDenies(denies: readonly SandboxFilesystemDeny[]): ConcreteDeny[] {
 	const merged = new Map<string, ConcreteDeny>();
-	for (const deny of denies) {
-		const paths = deny.scope === "glob" ? expandGlob(deny.pattern) : [deny.pattern];
-		for (const lexicalPath of paths) {
-			const metadata = lstatIfAvailable(lexicalPath);
-			if (!metadata) continue;
-			let path: string;
-			let directory: boolean;
-			try {
-				path = metadata.isSymbolicLink() ? realpathSync(lexicalPath) : resolve(lexicalPath);
+	function add(access: ConcreteDeny["access"], lexical: string, source = lexical) {
+		let path = resolve(lexical);
+		let directory: boolean;
+		try {
+			const metadata = lstatSync(source);
+			// Mask the target of an existing matching link without descending into it.
+			if (metadata.isSymbolicLink()) {
+				path = resolveDenyLink(path, source);
 				directory = statSync(path).isDirectory();
-			} catch (error) {
-				if (isMissing(error)) continue;
-				throw error;
+			} else {
+				directory = metadata.isDirectory();
 			}
-			const current = merged.get(path);
-			merged.set(path, {
-				path,
-				directory,
-				access: current ? mergeAccess(current.access, deny.access) : deny.access,
-			});
-			if (merged.size > MAX_GLOB_MATCHES) {
-				throw new Error(`Linux deny policy matched more than ${MAX_GLOB_MATCHES} paths`);
-			}
+		} catch (error) {
+			if (isMissingPath(error)) return;
+			throw error;
+		}
+		merged.set(path, { path, directory, access: mergeDenyAccess(merged.get(path)?.access, access) });
+		if (merged.size > MAX_GLOB_MATCHES) {
+			throw new Error("Linux deny policy matched more than " + MAX_GLOB_MATCHES + " paths");
 		}
 	}
+	for (const deny of denies) {
+		if (deny.scope !== "glob") add(deny.access, deny.pattern);
+	}
+	scanDenyGlobs(denies, (deny, path, source) => add(deny.access, path, source));
 	return removeRedundantDenies([...merged.values()]);
 }
 
-function expandGlob(pattern: string): string[] {
-	if (!pattern.startsWith("/")) throw new Error(`Linux deny glob must be absolute: ${pattern}`);
-	const firstGlob = pattern.search(/[?*[]/);
-	if (firstGlob < 0) return existsSync(pattern) ? [pattern] : [];
-	const prefix = pattern.slice(0, firstGlob);
-	const root = prefix.endsWith("/")
-		? prefix.slice(0, -1) || "/"
-		: dirname(prefix);
-	if (root === "/") {
-		throw new Error(`Linux deny glob cannot require a root filesystem scan: ${pattern}`);
-	}
-	if (!existsSync(root)) return [];
-	const matcher = globRegex(pattern);
-	const matches: string[] = [];
-	const pending = [root];
-	while (pending.length > 0) {
-		const directory = pending.pop() as string;
-		let entries: Dirent[];
-		try {
-			entries = readdirSync(directory, { withFileTypes: true });
-		} catch (error) {
-			if (isMissing(error)) continue;
-			throw error;
-		}
-		for (const entry of entries) {
-			const path = join(directory, entry.name);
-			if (matcher.test(path)) {
-				matches.push(path);
-				if (matches.length > MAX_GLOB_MATCHES) {
-					throw new Error(`Linux deny glob matched more than ${MAX_GLOB_MATCHES} paths: ${pattern}`);
-				}
-			}
-			if (entry.isDirectory()) pending.push(path);
-		}
-	}
-	return matches;
-}
-
-function globRegex(pattern: string): RegExp {
-	let source = "^";
-	for (let index = 0; index < pattern.length; index += 1) {
-		const character = pattern[index];
-		if (character === "*" && pattern[index + 1] === "*") {
-			index += 1;
-			if (pattern[index + 1] === "/") {
-				index += 1;
-				source += "(?:.*/)?";
-			} else source += ".*";
-		} else if (character === "*") source += "[^/]*";
-		else if (character === "?") source += "[^/]";
-		else if (character === "[") throw new Error("Linux deny glob character classes are unsupported");
-		else source += character.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
-	}
-	return new RegExp(`${source}$`);
-}
-
 function assertRepresentableGrantDenies(request: SandboxExecRequest): void {
-	const writableTrees = request.policy.grants.filter((right) =>
-		right.access === "write" && right.scope === "tree");
 	for (const right of [...request.policy.base_rights, ...request.policy.grants]) {
-		if (right.scope === "tree" && /[?*[]/.test(right.path)) {
-			throw new Error(`Linux sandbox tree rights cannot contain glob characters: ${right.path}`);
-		}
+		assertNonoPath(right.path, right.scope);
 	}
-	for (const right of writableTrees) {
-		for (const deny of request.policy.denies) {
-			if (deny.access === "read") continue;
-			if (
-				deny.scope === "glob" &&
-				deny.pattern.startsWith(`${right.path}/**/`)
-			) {
-				throw new Error(`Linux cannot safely grant writes to ${right.path} while protecting future denied paths`);
-			}
-			if (
-				deny.scope !== "glob" &&
-				isPathInside(right.path, deny.pattern) &&
-				!existsSync(deny.pattern)
-			) {
-				throw new Error(`Linux cannot safely grant writes to ${right.path} because denied path is missing: ${deny.pattern}`);
-			}
+	for (const right of request.policy.grants) {
+		if (right.access === "write" && right.scope === "tree") {
+			assertLinuxWritableTree(right.path, request.policy.denies);
 		}
 	}
 }
 
-function lstatIfAvailable(path: string): ReturnType<typeof lstatSync> | undefined {
-	try {
-		return lstatSync(path);
-	} catch (error) {
-		if (isMissing(error)) return undefined;
-		throw error;
+/** Validate each optional grant before approval and recheck at launch. */
+export function assertLinuxWritableTree(path: string, denies: readonly SandboxFilesystemDeny[]): void {
+	for (const deny of denies) {
+		// Read denies also mask writes. A glob rooted inside a new write grant
+		// could match files which do not yet exist at mount time.
+		if (deny.scope === "glob" && isInside(path, globRoot(deny.pattern))) {
+			throw new Error(`Linux cannot safely grant writes to ${path} while protecting future denied paths`);
+		}
+		if (deny.scope !== "glob" && isInside(path, deny.pattern) && !existsSync(deny.pattern)) {
+			throw new Error(`Linux cannot safely grant writes to ${path} because denied path is missing: ${deny.pattern}`);
+		}
 	}
-}
-
-function isMissing(error: unknown): boolean {
-	return Boolean(
-		error &&
-			typeof error === "object" &&
-			"code" in error &&
-			["ENOENT", "ENOTDIR"].includes(String(error.code)),
-	);
-}
-
-function isPathInside(root: string, path: string): boolean {
-	const rel = relative(root, path);
-	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`));
-}
-
-function mergeAccess(
-	left: SandboxFilesystemDeny["access"],
-	right: SandboxFilesystemDeny["access"],
-): SandboxFilesystemDeny["access"] {
-	return left === right ? left : "read_write";
 }
 
 function removeRedundantDenies(denies: ConcreteDeny[]): ConcreteDeny[] {
-	const ordered = denies.sort((left, right) =>
+	const directories = new Map(denies.filter((deny) => deny.directory).map((deny) => [deny.path, deny.access]));
+	return denies.filter(({ path, access }) => {
+		for (let parent = dirname(path); parent !== "/"; parent = dirname(parent)) {
+			const mask = directories.get(parent);
+			if (mask && (mask !== "write" || access === "write")) return false;
+		}
+		return true;
+	}).sort((left, right) =>
 		left.path.split("/").length - right.path.split("/").length || left.path.localeCompare(right.path));
-	return ordered.filter((deny, index) => !ordered.slice(0, index).some((parent) =>
-		parent.directory &&
-		deny.path.startsWith(`${parent.path}/`) &&
-		(parent.access !== "write" || deny.access === "write"),
-	));
 }

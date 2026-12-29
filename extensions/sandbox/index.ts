@@ -39,20 +39,14 @@ import {
 	canonicalize,
 	gitControlRoot,
 	isControlRootSymlink,
-	isProtectedPath,
-	isProtectedWritePath,
-	permissionCoversPath,
 	projectControlRoot,
 	resolveLexicalPermissionPath,
 } from "./io-permissions.ts";
-import {
-	isBaseReadAllowed,
-	isBaseWriteAllowed,
-	isDeniedByConfig,
-} from "./io-policy.ts";
+import { hasFileAccess, isProtectedOrDenied } from "./io-policy.ts";
 import { createNativeSandboxOps } from "./native-sandbox-ops.ts";
 import {
 	hostBash,
+	isLinkedDenyTarget,
 	type SandboxSourceEnvironment,
 } from "./sandbox-policy.ts";
 import {
@@ -282,11 +276,7 @@ export default function (pi: ExtensionAPI) {
 				reason: `Files are read-only. Change Files to Sandboxed or Full before writing ${path}.`,
 			};
 		}
-		if (
-			isProtectedPath(lexicalPath) ||
-			(access === "write" && isProtectedWritePath(lexicalPath)) ||
-			isDeniedByConfig(path, access, config, ctx.cwd)
-		) {
+		if (isProtectedOrDenied(lexicalPath, access, config, ctx.cwd)) {
 			return { block: true, reason: `Protected or machine-denied ${access} path cannot be granted: ${path}` };
 		}
 		const gitRoot = access === "write" ? gitControlRoot(lexicalPath, ctx.cwd) : undefined;
@@ -295,19 +285,23 @@ export default function (pi: ExtensionAPI) {
 		if (gitRoot && isControlRootSymlink(gitRoot)) {
 			return { block: true, reason: `Writes to a symlinked control folder cannot be granted: ${gitRoot}` };
 		}
-		const controlRoot = gitRoot;
 		const fileRights = captured.revalidatePermissions();
-		const allowed = controlRoot
+		const allowed = gitRoot
 			? fileRights.some((permission) =>
-				permission.kind === access && permission.directory && lexicalControlKey(permission.path) === lexicalControlKey(controlRoot))
-			: fileRights.some((permission) =>
-				(permission.kind === access || (access === "read" && permission.kind === "write")) && permissionCoversPath(permission, path)) ||
-				(access === "read" ? isBaseReadAllowed(path, config, ctx.cwd) : isBaseWriteAllowed(path, config, ctx.cwd));
+				permission.kind === access && permission.directory && lexicalControlKey(permission.path) === lexicalControlKey(gitRoot))
+			: hasFileAccess(path, access, fileRights, config, ctx.cwd);
 		if (!allowed) {
 			return {
 				block: true,
-				reason: `Sandbox policy denied ${access} access to ${controlRoot ?? path}. Use request_access for the smallest file or tree right, then explicitly retry the file tool.`,
+				reason: `Sandbox policy denied ${access} access to ${gitRoot ?? path}. Use request_access for the smallest file or tree right, then explicitly retry the file tool.`,
 			};
+		}
+		try {
+			if (isLinkedDenyTarget(path, access, config, ctx.cwd)) {
+				return { block: true, reason: `Sandbox policy denies ${access} to the target of a protected link: ${path}` };
+			}
+		} catch (error) {
+			return { block: true, reason: errorMessage(error) };
 		}
 		if ("path" in event.input && typeof event.input.path === "string") event.input.path = path;
 	});

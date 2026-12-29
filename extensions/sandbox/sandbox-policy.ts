@@ -1,6 +1,8 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, delimiter, isAbsolute, join } from "node:path";
+import { mergeDenyAccess, resolveDenyLink, scanDenyGlobs } from "./deny-scan.ts";
+import { assertNonoPath, containsGlob, expandDenyGlob } from "./filesystem-pattern.ts";
 import type {
 	SandboxExecRequest,
 	SandboxFilesystemDeny,
@@ -18,6 +20,9 @@ import {
 import {
 	canonicalize,
 	type IoPermission,
+	isControlRootSymlink,
+	isInside,
+	resolveLexicalPermissionPath,
 	resolvePermissionPath,
 } from "./io-permissions.ts";
 
@@ -172,17 +177,14 @@ function configRights(
 		throw new Error(`Native sandbox read/write roots cannot contain globs: ${entry}`);
 	} else path = resolvePermissionPath(entry, cwd);
 
-	if (access === "read" && !existsSync(path)) return [];
-	const directory = path === "/" || !existsSync(path) || statSync(path).isDirectory();
+	const exists = existsSync(path);
+	if (access === "read" && !exists) return [];
+	const directory = path === "/" || !exists || statSync(path).isDirectory();
 	return [{
 		access,
 		path,
 		scope: directory ? "tree" : "file",
-		missing_path: existsSync(path)
-			? "reject"
-			: directory
-				? "create_tree"
-				: "create_file",
+		missing_path: exists ? "reject" : "create_tree",
 	}];
 }
 
@@ -195,11 +197,30 @@ function permissionRight(permission: NativeFilePermission): SandboxFilesystemRig
 	};
 }
 
-function denyRules(
+/** A file tool can address the target of a denied symlink by its other name.
+ * Check once per tool call, never once for every stored grant. */
+export function isLinkedDenyTarget(
+	actual: string,
+	access: "read" | "write",
 	config: NativeSandboxConfig,
 	cwd: string,
-	permissions: readonly NativeFilePermission[],
+): boolean {
+	const rules = denyRules(config, canonicalize(cwd))
+		.filter((rule) => access === "write" || rule.access !== "write");
+	let denied = false;
+	scanDenyGlobs(rules, (_, path, source) => {
+		if (isInside(resolveDenyLink(path, source), actual)) denied = true;
+	}, { linksOnly: true });
+	return denied;
+}
+
+export function denyRules(
+	config: NativeSandboxConfig,
+	cwd: string,
+	permissions: readonly NativeFilePermission[] = [],
 ): SandboxFilesystemDeny[] {
+	// A metacharacter in the workspace prefix must never widen a scan.
+	assertNonoPath(cwd, "tree");
 	const rules = new Map<string, SandboxFilesystemDeny>();
 	for (const [access, entries] of [
 		["read" as const, config.filesystem?.denyRead ?? []],
@@ -208,23 +229,18 @@ function denyRules(
 		for (const entry of entries) {
 			const normalized = normalizeDeny(entry, cwd);
 			const key = `${normalized.pattern}:${normalized.scope}`;
-			const current = rules.get(key);
-			rules.set(key, {
-				...normalized,
-				access:
-					current && current.access !== access
-						? "read_write"
-						: current?.access ?? access,
-			});
+			rules.set(key, { ...normalized, access: mergeDenyAccess(rules.get(key)?.access, access) });
 		}
 	}
-	return [...rules.values()].filter((deny) => !permissions.some((permission) =>
-		permission.kind === "write" &&
-		permission.directory &&
-		deny.access === "write" &&
-		deny.scope !== "glob" &&
-		resolve(deny.pattern) === resolve(permission.path),
-	));
+	// Keep the default Git guard separate. An exact approval can never remove
+	// a machine deny, even one that explicitly names the same .git directory.
+	const approvedGitRoots = permissions
+		.filter(({ kind, directory, path }) => kind === "write" && directory &&
+			basename(path) === ".git" && isInside(cwd, path) && !isControlRootSymlink(path))
+		.map(({ path }) => path);
+	const denies = [...rules.values()];
+	denies.push({ access: "write", scope: "glob", pattern: join(cwd, "**/.git"), approvedGitRoots });
+	return denies;
 }
 
 function normalizeDeny(
@@ -233,13 +249,11 @@ function normalizeDeny(
 ): Omit<SandboxFilesystemDeny, "access"> {
 	if (containsGlob(entry)) {
 		assertGlobHasNoDotSegments(entry);
-		let pattern: string;
-		if (entry.startsWith("~/")) pattern = `${homedir()}/${entry.slice(2)}`;
-		else if (isAbsolute(entry)) pattern = entry;
-		else pattern = `${cwd}/${entry.includes("/") ? entry : `**/${entry}`}`;
+		const glob = expandDenyGlob(entry);
+		const pattern = isAbsolute(glob) ? glob : `${cwd}/${glob}`;
 		return { pattern, scope: "glob" };
 	}
-	const pattern = lexicalPath(entry, cwd);
+	const pattern = resolveLexicalPermissionPath(entry, cwd);
 	let scope: "file" | "tree" = "tree";
 	try {
 		if (existsSync(pattern) && !statSync(pattern).isDirectory()) scope = "file";
@@ -249,18 +263,8 @@ function normalizeDeny(
 	return { pattern, scope };
 }
 
-function lexicalPath(path: string, cwd: string): string {
-	if (path === "~") return homedir();
-	if (path.startsWith("~/")) return resolve(homedir(), path.slice(2));
-	return isAbsolute(path) ? resolve(path) : resolve(cwd, path);
-}
-
 function assertGlobHasNoDotSegments(value: string): void {
 	if (value.split("/").some((part) => part === "." || part === "..")) {
 		throw new Error(`Native sandbox deny globs cannot contain . or .. segments: ${value}`);
 	}
-}
-
-function containsGlob(value: string): boolean {
-	return value.includes("*") || value.includes("?") || value.includes("[");
 }

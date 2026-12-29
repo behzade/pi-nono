@@ -9,6 +9,8 @@ export interface SandboxFilesystemDeny {
 	access: "read" | "write" | "read_write";
 	pattern: string;
 	scope: "file" | "tree" | "glob";
+	/** Only the built-in workspace Git rule can have exceptions. */
+	approvedGitRoots?: readonly string[];
 }
 
 export interface SandboxDenial {

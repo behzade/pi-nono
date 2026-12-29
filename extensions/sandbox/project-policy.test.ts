@@ -8,6 +8,7 @@ import { DEFAULT_CONFIG, mergeGlobalConfig, normalizeConfig } from "./sandbox-co
 import {
 	accessPolicyAdditions,
 	activateProjectPolicy,
+	activateStoredSessionPolicy,
 	addProjectAccess,
 	addSessionAccess,
 	loadProjectPolicy,
@@ -26,6 +27,16 @@ function workspace(): string {
 
 const basePolicy = (): ProjectSandboxPolicy => ({ version: 1, rights: [] });
 const machine = mergeGlobalConfig(DEFAULT_CONFIG, {});
+
+test("exact host grants cannot select nono network groups", () => {
+	const cwd = workspace();
+	for (const host of ["GITHUB.", "gitlab", "azure", "documentation", "sigstore"]) {
+		assert.throws(() => normalizeConfig({ network: { allowedDomains: [host] } }), /nono network group/);
+		for (const add of [addProjectAccess, addSessionAccess]) {
+			assert.throws(() => add(basePolicy(), [{ kind: "network_host", host }], cwd, machine), /nono network group/);
+		}
+	}
+});
 
 test("project grants are host-owned and bound to the workspace identity", () => {
 	const cwd = workspace();
@@ -87,22 +98,27 @@ test("broad grants retain nested machine denies", () => {
 	assert(request.policy.denies.some((deny) => deny.pattern === join(homedir(), ".ssh")));
 	assert(request.policy.denies.some((deny) => deny.pattern === `${cwd}/**/.env`));
 
-	const homeWrite = activateProjectPolicy({
+	const homeWrite: ProjectSandboxPolicy = {
 		version: 1,
 		rights: [{ kind: "filesystem", access: "write", path: "~", scope: "tree" }],
-	}, cwd, machine);
-	assert(homeWrite.filesystem.some((right) => right.path === homedir() && right.directory));
+	};
+	if (process.platform === "linux") {
+		assert.throws(() => activateProjectPolicy(homeWrite, cwd, machine), /denied path is missing/);
+	} else {
+		const active = activateProjectPolicy(homeWrite, cwd, machine);
+		assert(active.filesystem.some((right) => right.path === homedir() && right.directory));
+	}
 
-	mkdirSync(join(cwd, "blocked"));
-	const fixedDenyConfig = { filesystem: { denyWrite: ["blocked"] } };
+	mkdirSync(join(cwd, "parent/blocked"), { recursive: true });
+	const fixedDenyConfig = { filesystem: { denyWrite: ["parent/blocked"] } };
 	const broadWrite = activateProjectPolicy({
 		version: 1,
-		rights: [{ kind: "filesystem", access: "write", path: ".", scope: "tree" }],
+		rights: [{ kind: "filesystem", access: "write", path: "parent", scope: "tree" }],
 	}, cwd, fixedDenyConfig);
 	const writeRequest = buildSandboxExecRequest(
 		"broad-write", "true", cwd, undefined, fixedDenyConfig, broadWrite.filesystem, [], [], process.env,
 	);
-	assert(writeRequest.policy.denies.some((deny) => deny.pattern === join(cwd, "blocked")));
+	assert(writeRequest.policy.denies.some((deny) => deny.pattern === join(cwd, "parent/blocked")));
 });
 
 test("machine denies and protected control paths take precedence", () => {
@@ -147,6 +163,53 @@ test("stored grants activate independently and stale paths become inactive", () 
 	assert.deepEqual(loaded.networkHosts, ["example.com"]);
 	assert.equal(loaded.filesystem.length, 0);
 	assert(loaded.inactive.some((entry) => /stale/.test(entry)));
+});
+
+test("invalid grants leave other project and session rights active", () => {
+	const cwd = workspace();
+	const directory = join(homedir(), "grant-target");
+	mkdirSync(join(directory, "[id]"), { recursive: true });
+	writeFileSync(join(directory, "$slug.ts"), "sample");
+	const config = mergeGlobalConfig(machine, { filesystem: { denyWrite: ["~/grant-target/locked"] } });
+	const blocked = [
+		{ path: "~/grant-target/[id]", scope: "tree", error: /glob/ },
+		{ path: "~/grant-target/$slug.ts", scope: "file", error: /variable references/ },
+		{ path: "~/grant-target", scope: "tree", error: process.platform === "linux" ? /denied path is missing/ : null },
+	] as const;
+	const stored: ProjectSandboxPolicy = { version: 1, rights: [{ kind: "network_host", host: "example.org" }] };
+	for (const { path, scope, error } of blocked) {
+		const right = { kind: "filesystem", access: "write", path, scope } as const;
+		stored.rights.push(right);
+		if (!error) continue;
+		for (const add of [addProjectAccess, addSessionAccess]) {
+			assert.throws(() => add(basePolicy(), [right], cwd, config), error);
+		}
+	}
+	saveProjectPolicy(cwd, stored);
+	for (const active of [loadProjectPolicy(cwd, config), activateStoredSessionPolicy(stored, cwd, config)]) {
+		assert.equal(active.inactive.length, process.platform === "linux" ? 3 : 2);
+		assert.equal(active.filesystem.length, process.platform === "linux" ? 0 : 1);
+		assert.deepEqual(active.networkHosts, ["example.org"]);
+	}
+	writeFileSync(join(directory, "locked"), "fixture");
+	assert.deepEqual(loadProjectPolicy(cwd, config).filesystem, [{ kind: "write", path: directory, directory: true }]);
+});
+
+test("only exact Git roots can be approved and machine denies still win", () => {
+	const cwd = workspace();
+	mkdirSync(join(cwd, "nested/.git/hooks"), { recursive: true });
+	mkdirSync(join(cwd, ".git"));
+	const write = (path: string) => ({ kind: "filesystem", access: "write", scope: "tree", path } as const);
+	const broad: ProjectSandboxPolicy = { version: 1, rights: [write("nested")] };
+	for (const add of [addProjectAccess, addSessionAccess]) {
+		const active = add(broad, [write("nested/.git")], cwd, machine);
+		assert(active.filesystem.some((entry) => entry.path === join(cwd, "nested/.git")));
+		assert.throws(() => add(basePolicy(), [write("nested/.git/hooks")], cwd, machine), /explicit grant/);
+		for (const root of [".git", "nested/.git"]) {
+			const config = mergeGlobalConfig(machine, { filesystem: { denyWrite: [root] } });
+			assert.throws(() => add(basePolicy(), [write(root)], cwd, config), /machine-denied/);
+		}
+	}
 });
 
 test("malformed stored entries grant nothing without disabling valid siblings", () => {

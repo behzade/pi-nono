@@ -1,5 +1,5 @@
-import { homedir } from "node:os";
-import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, relative } from "node:path";
+import { containsGlob, expandDenyGlob, globRegex } from "./filesystem-pattern.ts";
 import { hostDevelopmentPaths } from "./host-development-paths.ts";
 import type { NativeSandboxConfig } from "./sandbox-config.ts";
 import {
@@ -7,51 +7,58 @@ import {
 	gitControlRoot,
 	isDefaultWritePath,
 	isInside,
+	isProtectedPath,
+	isProtectedWritePath,
+	permissionCoversPath,
+	type IoPermission,
 	projectControlRoot,
+	resolveLexicalPermissionPath,
 	resolvePermissionPath,
 } from "./io-permissions.ts";
 
-export function isBaseReadAllowed(
+export function isProtectedOrDenied(
 	path: string,
+	access: "read" | "write",
 	config: NativeSandboxConfig,
 	cwd: string,
 ): boolean {
-	const actual = canonicalize(path);
-	return (config.filesystem?.allowRead ?? []).some((root) => {
-		if (root === ":root") return true;
-		if (root === ":development_storage") {
-			return hostDevelopmentPaths().some((entry) => isInside(entry.path, actual));
-		}
-		if (root === ":workspace_roots" || root === ".") {
-			return isInside(canonicalize(cwd), actual);
-		}
-		if (root.startsWith(":")) return false;
-		return isInside(resolvePermissionPath(root, cwd), actual);
-	});
+	const protectedPath = access === "write" ? isProtectedWritePath(path) : isProtectedPath(path);
+	return protectedPath || isDeniedByConfig(path, access, config, cwd);
 }
 
-export function isBaseWriteAllowed(
+/** Call after checking protected paths and the exact Git control root. */
+export function hasFileAccess(
 	path: string,
+	access: "read" | "write",
+	permissions: readonly IoPermission[],
 	config: NativeSandboxConfig,
 	cwd: string,
 ): boolean {
-	if (gitControlRoot(path, cwd)) return false;
-	if (projectControlRoot(path, cwd)) return false;
+	return permissions.some((permission) =>
+		(permission.kind === access || permission.kind === "write") && permissionCoversPath(permission, path)) ||
+		(access === "read" ? isBaseReadAllowed(path, config, cwd) : isBaseWriteAllowed(path, config, cwd));
+}
+
+function matchesBaseRoot(root: string, actual: string, cwd: string): boolean {
+	if (root === ":development_storage") {
+		return hostDevelopmentPaths().some((entry) => isInside(entry.path, actual));
+	}
+	if (root === "." || root === ":workspace_roots") return isInside(canonicalize(cwd), actual);
+	return !root.startsWith(":") && isInside(resolvePermissionPath(root, cwd), actual);
+}
+
+export function isBaseReadAllowed(path: string, config: NativeSandboxConfig, cwd: string): boolean {
 	const actual = canonicalize(path);
-	if (isDefaultWritePath(actual, cwd)) return true;
-	return (config.filesystem?.allowWrite ?? []).some((root) => {
-		if (root === ":development_storage") {
-			return hostDevelopmentPaths().some((entry) => isInside(entry.path, actual));
-		}
-		if (root === "." || root === ":workspace_roots") {
-			return isInside(canonicalize(cwd), actual);
-		}
-		if (root === ":tmpdir" || root === ":slash_tmp") {
-			return isDefaultWritePath(actual, cwd);
-		}
-		if (root.startsWith(":")) return false;
-		return isInside(resolvePermissionPath(root, cwd), actual);
-	});
+	return (config.filesystem?.allowRead ?? []).some((root) =>
+		root === ":root" || matchesBaseRoot(root, actual, cwd));
+}
+
+export function isBaseWriteAllowed(path: string, config: NativeSandboxConfig, cwd: string): boolean {
+	if (gitControlRoot(path, cwd) || projectControlRoot(path, cwd)) return false;
+	const actual = canonicalize(path);
+	// The default write paths already include :tmpdir and :slash_tmp.
+	return isDefaultWritePath(actual, cwd) ||
+		(config.filesystem?.allowWrite ?? []).some((root) => matchesBaseRoot(root, actual, cwd));
 }
 
 export function isDeniedByConfig(
@@ -64,30 +71,27 @@ export function isDeniedByConfig(
 		...(config.filesystem?.denyRead ?? []),
 		...(access === "write" ? (config.filesystem?.denyWrite ?? []) : []),
 	];
-	return rules.some((rule) => matchesPathRule(rule, path, cwd));
+	const actual = canonicalize(path);
+	return rules.some((rule) => matchesRule(rule, path, actual, cwd));
 }
 
 export function matchesPathRule(rule: string, path: string, cwd: string): boolean {
+	return matchesRule(rule, path, canonicalize(path), cwd);
+}
+
+function matchesRule(rule: string, path: string, actual: string, cwd: string): boolean {
 	if (rule.startsWith(":")) return false;
 	if (!containsGlob(rule)) {
-		return isInside(resolveRulePath(rule, cwd), path);
+		return isInside(resolveLexicalPermissionPath(rule, cwd), path) ||
+			isInside(resolveRulePath(rule, cwd), actual);
 	}
-	const actualPath = canonicalize(path);
-	const normalizedPath = actualPath.split(sep).join("/");
-	const expandedRule = rule.startsWith("~/")
-		? `${homedir()}/${rule.slice(2)}`
-		: rule;
-	const normalizedRule = expandedRule.split(sep).join("/");
-	if (isAbsolute(expandedRule)) {
-		return globRegex(normalizedRule).test(normalizedPath);
-	}
-	const relativePath = relative(canonicalize(cwd), actualPath).split(sep).join("/");
-	if (relativePath === ".." || relativePath.startsWith("../")) return false;
-	const pattern = globRegex(normalizedRule);
-	return (
-		pattern.test(relativePath) ||
-		(!normalizedRule.includes("/") && pattern.test(basename(actualPath)))
-	);
+	const glob = expandDenyGlob(rule);
+	// A matched folder covers its children on both native backends.
+	const pattern = globRegex(glob, { descendants: true });
+	if (isAbsolute(glob)) return pattern.test(path) || pattern.test(actual);
+	const matches = (base: string, name: string) =>
+		isInside(base, name) && pattern.test(relative(base, name));
+	return matches(cwd, path) || matches(canonicalize(cwd), actual);
 }
 
 function resolveRulePath(rule: string, cwd: string): string {
@@ -100,37 +104,8 @@ function resolveRulePath(rule: string, cwd: string): string {
 			"code" in error &&
 			(error.code === "EACCES" || error.code === "EPERM")
 		) {
-			if (rule === "~") return homedir();
-			if (rule.startsWith("~/")) return resolve(homedir(), rule.slice(2));
-			return isAbsolute(rule) ? resolve(rule) : resolve(cwd, rule);
+			return resolveLexicalPermissionPath(rule, cwd);
 		}
 		throw error;
 	}
-}
-
-function containsGlob(value: string): boolean {
-	return value.includes("*") || value.includes("?") || value.includes("[");
-}
-
-function globRegex(glob: string): RegExp {
-	let pattern = "";
-	for (let index = 0; index < glob.length; index += 1) {
-		const char = glob[index] ?? "";
-		if (char === "*" && glob[index + 1] === "*") {
-			if (glob[index + 2] === "/") {
-				pattern += "(?:.*/)?";
-				index += 2;
-			} else {
-				pattern += ".*";
-				index += 1;
-			}
-		} else if (char === "*") {
-			pattern += "[^/]*";
-		} else if (char === "?") {
-			pattern += "[^/]";
-		} else {
-			pattern += char.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
-		}
-	}
-	return new RegExp(`^(?:${pattern})$`);
 }

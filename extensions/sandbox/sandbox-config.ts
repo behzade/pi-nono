@@ -1,5 +1,5 @@
 import { isIP } from "node:net";
-import { normalizeNetworkHost } from "./io-permissions.ts";
+import { NONO_STATE_DIRS, normalizeAllowedHost, normalizeNetworkHost } from "./io-permissions.ts";
 
 export type FilesystemAccessMode = "read-only" | "sandboxed" | "full";
 export type NetworkAccessMode = "sandboxed" | "full";
@@ -54,6 +54,9 @@ export interface NativeSandboxConfig {
 	filesystem?: NativeSandboxFilesystemConfig;
 	shellEnvironment?: NativeSandboxShellEnvironmentConfig;
 }
+
+const nonoState = NONO_STATE_DIRS.map((path) => "~/" + path);
+const workspaceSecrets = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key"];
 
 export const DEFAULT_CONFIG: Required<
 	Pick<NativeSandboxConfig, "enabled" | "backend">
@@ -124,7 +127,7 @@ export const DEFAULT_CONFIG: Required<
 			"~/.kube",
 			"~/.docker",
 			"~/.netrc",
-			"~/.nono",
+			...nonoState,
 			"~/.npmrc",
 			"~/.pypirc",
 			"~/.config/gcloud",
@@ -135,22 +138,15 @@ export const DEFAULT_CONFIG: Required<
 			"~/.pi/agent/auth.json",
 			"~/.claude",
 			"~/.codex/auth.json",
-			"**/.env",
-			"**/.env.*",
-			"**/*.pem",
-			"**/*.key",
+			...workspaceSecrets,
 		],
 		allowWrite: [".", ":tmpdir", ":slash_tmp", ":development_storage"],
 		denyWrite: [
-			".git",
 			".pi",
-			"**/.env",
-			"**/.env.*",
-			"**/*.pem",
-			"**/*.key",
+			...workspaceSecrets,
 			"~/.config/pi-nono",
 			"~/.local/state/nix/profiles",
-			"~/.nono",
+			...nonoState,
 			"~/.pi",
 			"~/.claude",
 			"~/.codex",
@@ -296,7 +292,7 @@ function exactNetworkHosts(value: unknown, field: string): string[] | undefined 
 	const entries = nonEmptyStrings(value, field);
 	if (!entries) return undefined;
 	try {
-		return unique(entries.map(normalizeNetworkHost));
+		return unique(entries.map(normalizeAllowedHost));
 	} catch (error) {
 		throw new Error(
 			`${field} must contain exact hostnames or IPs: ${

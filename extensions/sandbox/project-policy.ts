@@ -1,8 +1,14 @@
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from "node:path";
+import { assertNonoPath } from "./filesystem-pattern.ts";
+import { assertLinuxWritableTree } from "./linux-deny-layer.ts";
+import { denyRules } from "./sandbox-policy.ts";
+import type { SandboxFilesystemDeny } from "./sandbox-protocol.ts";
 import {
+	DEFAULT_CONFIG,
 	filesystemAccessMode,
+	mergeGlobalConfig,
 	networkAccessMode,
 	type NativeSandboxConfig,
 } from "./sandbox-config.ts";
@@ -11,18 +17,12 @@ import {
 	gitControlRoot,
 	isControlRootSymlink,
 	isInside,
-	isProtectedPath,
-	isProtectedWritePath,
+	normalizeAllowedHost,
 	normalizeNetworkHost,
-	permissionCoversPath,
 	projectControlRoot,
 	type IoPermission,
 } from "./io-permissions.ts";
-import {
-	isBaseReadAllowed,
-	isBaseWriteAllowed,
-	isDeniedByConfig,
-} from "./io-policy.ts";
+import { hasFileAccess, isProtectedOrDenied } from "./io-policy.ts";
 import { networkRuleMatches, runtimeNetworkHosts } from "./network-policy.ts";
 import {
 	projectPolicyPath,
@@ -149,6 +149,7 @@ function activateNormalizedPolicy(
 ): ActiveProjectPolicy {
 	const activeRights: ProjectAccessRight[] = [];
 	const filesystem: IoPermission[] = [];
+	let linuxDenies: SandboxFilesystemDeny[] | undefined;
 	const networkHosts = new Set<string>();
 	const localPorts = new Set<number>();
 	for (const right of policy.rights) {
@@ -160,7 +161,12 @@ function activateNormalizedPolicy(
 				assertNetworkHostAllowed(right, config);
 				networkHosts.add(right.host);
 			} else {
-				filesystem.push(activateFilesystemRight(right, cwd, config));
+				const permission = activateFilesystemRight(right, cwd, config);
+				if (process.platform === "linux" && permission.kind === "write" && permission.directory) {
+					linuxDenies ??= denyRules(mergeGlobalConfig(DEFAULT_CONFIG, config), canonicalize(cwd));
+					assertLinuxWritableTree(permission.path, linuxDenies);
+				}
+				filesystem.push(permission);
 			}
 			activeRights.push(right);
 		} catch (error) {
@@ -263,21 +269,14 @@ function rightAlreadyAllowed(
 	if (filesystemAccessMode(config) === "full") return true;
 	const lexical = expandPortablePath(request.path, cwd);
 	const actual = canonicalize(lexical);
-	if (active.filesystem.some((permission) =>
-		(permission.kind === request.access || (request.access === "read" && permission.kind === "write")) &&
-		permissionCoversPath(permission, actual))) {
-		return true;
+	if (isProtectedOrDenied(lexical, request.access, config, cwd)) return false;
+	if (request.access === "write" && projectControlRoot(lexical, cwd)) return false;
+	// A grant for an ancestor never includes a repository's control directory.
+	if (request.access === "write" && gitControlRoot(lexical, cwd)) {
+		return active.filesystem.some((permission) =>
+			permission.kind === "write" && permission.directory && permission.path === actual);
 	}
-	if (
-		isProtectedPath(lexical) ||
-		(request.access === "write" && isProtectedWritePath(lexical)) ||
-		isDeniedByConfig(actual, request.access, config, cwd)
-	) {
-		return false;
-	}
-	return request.access === "read"
-		? isBaseReadAllowed(actual, config, cwd)
-		: isBaseWriteAllowed(actual, config, cwd);
+	return hasFileAccess(actual, request.access, active.filesystem, config, cwd);
 }
 
 export function requestsRequireSessionScope(
@@ -464,7 +463,7 @@ function normalizeRight(value: unknown, allowAbsolutePaths = false): ProjectAcce
 	if (right.kind === "network_host") {
 		assertKnownKeys(right, ["kind", "host"], "network_host right");
 		if (typeof right.host !== "string") throw new Error("network_host host must be a string");
-		return { kind: "network_host", host: normalizeNetworkHost(right.host) };
+		return { kind: "network_host", host: normalizeAllowedHost(right.host) };
 	}
 	if (right.kind === "network_endpoint") {
 		assertKnownKeys(right, ["kind", "host", "port"], "network_endpoint right");
@@ -489,34 +488,29 @@ function activateFilesystemRight(
 	const lexical = expandPortablePath(right.path, cwd);
 	assertNoExistingSymlink(right.path, cwd);
 	const actual = canonicalize(lexical);
+	assertNonoPath(actual, right.scope);
 	const projectRoot = right.access === "write" ? projectControlRoot(lexical, cwd) : undefined;
 	if (projectRoot) {
 		throw new Error("Project policy cannot grant sandboxed writes to project .pi");
 	}
 	const gitRoot = right.access === "write" ? gitControlRoot(lexical, cwd) : undefined;
-	const explicitGitRoot = gitRoot !== undefined && actual === canonicalize(gitRoot);
-	if (
-		isProtectedPath(lexical) ||
-		(right.access === "write" && isProtectedWritePath(lexical)) ||
-		(isDeniedByConfig(actual, right.access, config, cwd) && !explicitGitRoot)
-	) {
+	if (gitRoot && (right.scope !== "tree" || actual !== canonicalize(gitRoot))) {
+		throw new Error("Git writes require an explicit grant for the .git directory");
+	}
+	if (isProtectedOrDenied(lexical, right.access, config, cwd)) {
 		throw new Error(`Project policy cannot grant protected or machine-denied ${right.access} access: ${right.path}`);
 	}
 	if (!existsSync(actual)) {
 		throw new Error(`Filesystem rights must target an existing path; approve an existing parent directory instead: ${right.path}`);
 	}
-	if (existsSync(actual)) {
-		const directory = statSync(actual).isDirectory();
-		if ((right.scope === "tree") !== directory) {
-			throw new Error(`Project policy ${right.scope} scope does not match the existing path type: ${right.path}`);
-		}
+	const directory = statSync(actual).isDirectory();
+	if ((right.scope === "tree") !== directory) {
+		throw new Error(`Project policy ${right.scope} scope does not match the existing path type: ${right.path}`);
 	}
-	if (right.access === "write") {
-		if (gitRoot && isControlRootSymlink(gitRoot)) {
-			throw new Error(`Project policy cannot grant a symlinked control root: ${gitRoot}`);
-		}
+	if (gitRoot && isControlRootSymlink(gitRoot)) {
+		throw new Error(`Project policy cannot grant a symlinked control root: ${gitRoot}`);
 	}
-	return { kind: right.access, path: actual, directory: right.scope === "tree" };
+	return { kind: right.access, path: actual, directory };
 }
 
 function portableRequestPath(value: unknown, cwd: string, allowAbsolutePaths: boolean): string {

@@ -1,106 +1,131 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
-import type { SandboxExecRequest, SandboxFilesystemDeny } from "./sandbox-protocol.ts";
+import test, { type TestContext } from "node:test";
+import { buildSandboxExecRequest } from "./sandbox-policy.ts";
 import {
 	buildLinuxDenyLaunch,
-	concreteLinuxDeniesForTest,
+	concreteLinuxDenies,
 	LINUX_NONO_HOME,
 } from "./linux-deny-layer.ts";
 
-test("expands workspace denies without following or scanning outside the static root", () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-nono-denies-"));
-	try {
-		mkdirSync(join(root, "nested"));
-		mkdirSync(join(root, ".pi"));
-		writeFileSync(join(root, ".env"), "secret");
-		writeFileSync(join(root, "nested", "service.key"), "secret");
-		writeFileSync(join(root, "nested", "visible.txt"), "ok");
-		const denies: SandboxFilesystemDeny[] = [
-			{ access: "read_write", pattern: `${root}/**/.env`, scope: "glob" },
-			{ access: "read_write", pattern: `${root}/**/*.key`, scope: "glob" },
-			{ access: "write", pattern: join(root, ".pi"), scope: "tree" },
-		];
-		const concrete = concreteLinuxDeniesForTest(denies);
-		assert.equal(concrete.length, 3);
-		assert.ok(concrete.some((deny) => deny.access === "write" && deny.path === join(root, ".pi") && deny.directory));
-		assert.ok(concrete.some((deny) => deny.access === "read_write" && deny.path === join(root, ".env") && !deny.directory));
-		assert.ok(concrete.some((deny) => deny.access === "read_write" && deny.path === join(root, "nested", "service.key") && !deny.directory));
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
+function workspace(t: TestContext): string {
+	const root = mkdtempSync(join(tmpdir(), "pi-denies-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	return root;
+}
+
+test("scans only static directories and skips symlinked subtrees", (t) => {
+	const root = workspace(t);
+	const other = workspace(t);
+	mkdirSync(join(other, "sub"));
+	writeFileSync(join(other, "sub", ".env"), "private");
+	symlinkSync(other, join(root, "link"));
+	const scan = (pattern: string) => concreteLinuxDenies([{ access: "read", pattern, scope: "glob" }]);
+	assert.deepEqual(scan(`${root}/**/.env`), []);
+	assert.throws(() => scan(`${root}/link/sub/**/.env`), /crosses a symlink/);
+	assert.throws(() => scan("/**/.env"), /root filesystem scan/);
+	assert.throws(() => scan("///**/.env"), /Invalid deny glob/);
+	assert.throws(() => scan(`${root}/sub/../**/.env`), /Invalid deny glob/);
 });
 
-test("rejects writable grants whose future denied paths cannot be mounted", () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-nono-write-denies-"));
-	try {
-		const request = {
-			cwd: root,
-			policy: {
-				filesystem_mode: "sandboxed",
-				base_rights: [],
-				grants: [{ access: "write", path: root, scope: "tree", missing_path: "reject" }],
-				denies: [{ access: "read_write", pattern: `${root}/**/.env`, scope: "glob" }],
-			},
-		} as SandboxExecRequest;
-		assert.throws(
-			() => buildLinuxDenyLaunch("/fixed/bwrap", "/fixed/nono", [], request, root),
-			/cannot safely grant writes/,
-		);
-		request.policy.denies = [{
-			access: "write",
-			pattern: join(root, "missing-protected"),
-			scope: "tree",
-		}];
-		assert.throws(
-			() => buildLinuxDenyLaunch("/fixed/bwrap", "/fixed/nono", [], request, root),
-			/denied path is missing/,
-		);
-	} finally {
-		rmSync(root, { recursive: true, force: true });
+for (const stage of ["opened root", "listed child"]) {
+	test(`replacing the ${stage} with a symlink cannot redirect a deny scan`, (t) => {
+		const base = workspace(t);
+		const root = join(base, "workspace");
+		const child = join(root, "child");
+		const other = join(base, "other");
+		mkdirSync(child, { recursive: true });
+		mkdirSync(other);
+		writeFileSync(join(other, ".env"), "outside");
+		const swap = (path: string) => {
+			renameSync(path, join(base, "previous"));
+			symlinkSync(other, path);
+		};
+		let reads = 0;
+		let outside = false;
+		const original = fs.readdirSync;
+		const mock = t.mock.method(fs, "readdirSync", (path: string, options: { withFileTypes: true }) => {
+			reads++;
+			if (reads === 1 && stage === "opened root") swap(root);
+			const entries = original(path, options);
+			if (entries.some((entry) => entry.name === ".env")) outside = true;
+			if (reads === 1 && stage === "listed child") swap(child);
+			return entries;
+		});
+		syncBuiltinESMExports();
+		try {
+			assert.throws(() => concreteLinuxDenies([
+				{ access: "read", pattern: join(root, "**/.env"), scope: "glob" },
+			]), /changed during scan|crosses a symlink/);
+			assert.ok(reads > 0);
+			assert.equal(outside, false);
+		} finally {
+			mock.mock.restore();
+			syncBuiltinESMExports();
+		}
+	});
+}
+
+test("Linux masks question globs and preserves read access and exact Git grants", (t) => {
+	const root = workspace(t);
+	for (const name of [".git", "one/.git", "two/.git", "docs", "linked", "metadata"]) {
+		mkdirSync(join(root, name), { recursive: true });
 	}
+	symlinkSync("../metadata", join(root, "linked/.git"));
+	for (const name of ["docs/private1.txt", "docs/private12.txt", "docs/a.locked", "one/.git/config"]) {
+		writeFileSync(join(root, name), "fixture");
+	}
+	const matches = concreteLinuxDenies([
+		{ access: "write", pattern: join(root, "**/.git"), scope: "glob", approvedGitRoots: [join(root, "one/.git")] },
+		{ access: "write", pattern: join(root, "one/.git/config"), scope: "file" },
+		{ access: "read", pattern: join(root, "docs/private?.txt"), scope: "glob" },
+		{ access: "write", pattern: join(root, "**/*.locked"), scope: "glob" },
+	]);
+	assert.deepEqual(Object.fromEntries(matches.map(({ path, access }) => [path.slice(root.length + 1), access])), {
+		".git": "write", "two/.git": "write", "one/.git/config": "write", metadata: "write",
+		"docs/private1.txt": "read", "docs/a.locked": "write",
+	});
 });
 
-test("wraps nono with fixed bubblewrap deny mounts", () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-nono-denies-"));
-	try {
-		const denied = join(root, ".env");
-		writeFileSync(denied, "secret");
-		const request = {
-			cwd: root,
-			policy: {
-				filesystem_mode: "sandboxed",
-				base_rights: [],
-				grants: [],
-				denies: [{ access: "read_write", pattern: denied, scope: "file" }],
-			},
-		} as SandboxExecRequest;
-		const launch = buildLinuxDenyLaunch(
-			"/fixed/bwrap",
-			"/fixed/nono",
-			["run", "--", "/bin/true"],
-			request,
-			root,
-		);
-		assert.equal(launch.program, "/fixed/bwrap");
-		assert.deepEqual(launch.args.slice(-7), [
-			"--chdir",
-			root,
-			"--",
-			"/fixed/nono",
-			"run",
-			"--",
-			"/bin/true",
-		]);
-		assert.ok(launch.args.includes(denied));
-		assert.ok(launch.args.includes("--ro-bind"));
-		const homeBind = launch.args.indexOf(LINUX_NONO_HOME);
-		assert(homeBind > 0);
-		assert.equal(launch.args[homeBind - 2], "--bind");
-		assert.equal(launch.args[homeBind - 1], join(root, "nono-home"));
-	} finally {
-		rmSync(root, { recursive: true, force: true });
+test("rejects writable grants whose future denied paths cannot be mounted", (t) => {
+	const root = workspace(t);
+	const request = buildSandboxExecRequest("broad", "true", root, 5, {},
+		[{ kind: "write", path: root, directory: true }], [], [], process.env);
+	const launch = () => buildLinuxDenyLaunch("/fixed/bwrap", "/fixed/nono", [], request, root);
+	assert.throws(launch, /cannot safely grant writes/);
+	request.policy.denies = [{ access: "write", scope: "tree", pattern: join(root, "missing-protected") }];
+	assert.throws(launch, /denied path is missing/);
+	request.policy.denies = [{ access: "read", scope: "glob", pattern: join(root, "docs/private?.txt") }];
+	assert.throws(launch, /protecting future denied paths/);
+});
+
+test("wraps nono with fixed Bubblewrap mounts and hides only denied files", (t) => {
+	const root = workspace(t);
+	mkdirSync(join(root, "nested"));
+	mkdirSync(join(root, ".pi"));
+	for (const name of [".env", "nested/service.key", "nested/visible.txt"]) {
+		writeFileSync(join(root, name), "fixture");
 	}
+	const request = buildSandboxExecRequest("mount", "true", root, 5, {}, [], [], [], process.env);
+	const command = ["run", "--", "/bin/true"];
+	const { program, args } = buildLinuxDenyLaunch("/fixed/bwrap", "/fixed/nono", command, request, root);
+	assert.equal(program, "/fixed/bwrap");
+	assert.deepEqual(args.slice(-7), ["--chdir", root, "--", "/fixed/nono", ...command]);
+	const home = args.indexOf(LINUX_NONO_HOME);
+	assert.deepEqual(args.slice(home - 2, home + 4), [
+		"--bind", join(root, "nono-home"), LINUX_NONO_HOME,
+		"--ro-bind", join(root, "profile.json"), join(LINUX_NONO_HOME, "profile.json"),
+	]);
+	for (const file of [".env", "nested/service.key"]) {
+		const path = join(root, file);
+		const index = args.indexOf(path);
+		assert.deepEqual(args.slice(index - 2, index + 1), ["--ro-bind", join(root, "denied-file"), path]);
+	}
+	const control = join(root, ".pi");
+	const index = args.indexOf(control);
+	assert.deepEqual(args.slice(index - 1, index + 2), ["--ro-bind", control, control]);
+	assert(!args.includes(join(root, "nested/visible.txt")));
 });

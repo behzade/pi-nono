@@ -1,13 +1,30 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { buildSandboxExecRequest } from "./sandbox-policy.ts";
+import { buildSandboxExecRequest, isLinkedDenyTarget } from "./sandbox-policy.ts";
 import { DEFAULT_CONFIG } from "./sandbox-config.ts";
 import { canonicalize } from "./io-permissions.ts";
 
 const sourceEnvironment = Object.freeze({ ...process.env });
+
+test("direct file tools respect a linked Git directory and machine-denied link targets", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-deny-link-"));
+	for (const name of ["sub", "metadata", "private"]) mkdirSync(join(cwd, name));
+	symlinkSync("../metadata", join(cwd, "sub/.git"));
+	symlinkSync("../private", join(cwd, "sub/private1.txt"));
+	symlinkSync("pending", join(cwd, ".env"));
+	const config = { filesystem: { denyRead: ["sub/private?.txt", "**/.env"] } };
+	const denied = (name: string, access: "read" | "write") =>
+		isLinkedDenyTarget(join(cwd, name), access, config, cwd);
+	assert.equal(denied("metadata/HEAD", "read"), false);
+	assert.equal(denied("metadata/HEAD", "write"), true);
+	assert.equal(denied("private/child", "read"), true);
+	assert.equal(denied("private/child", "write"), true);
+	assert.equal(denied("private-sibling", "write"), false);
+	assert.equal(denied("pending", "write"), true);
+});
 
 test("maps current base rights and command-local folder grants", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "pi-sandbox-policy-"));
@@ -202,6 +219,13 @@ test("native deny globs reject dot segments before reaching Rust", () => {
 			/cannot contain \. or \.\./,
 		);
 	}
+});
+
+test("a wildcard in the workspace name cannot redirect a deny scan to its parent", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-?-"));
+	assert.throws(() => isLinkedDenyTarget(join(cwd, "input"), "read", DEFAULT_CONFIG, cwd), /glob/);
+	assert.throws(() =>
+		buildSandboxExecRequest("check", "true", cwd, 5, DEFAULT_CONFIG, [], [], [], sourceEnvironment), /glob/);
 });
 
 test("nono policy maps approved hosts and exact loopback ports", () => {
