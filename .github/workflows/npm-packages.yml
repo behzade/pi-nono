@@ -88,7 +88,7 @@ jobs:
           npm install --ignore-scripts --legacy-peer-deps \
             "../tarballs/$NATIVE-$version.tgz" \
             "../tarballs/pi-nono-$version.tgz" \
-            @earendil-works/pi-coding-agent@0.84.2 "typebox@$typebox"
+            @earendil-works/pi-coding-agent@1.12.0 "typebox@$typebox"
           # Node only strips TypeScript outside node_modules.
           cp -R node_modules/pi-nono smoke
           cp ../../extensions/sandbox/{test-setup,*.test}.ts smoke/
@@ -110,8 +110,10 @@ jobs:
         working-directory: dist/install
         run: |
           mkdir home
+          # Pi can exit successfully after an extension fails to load.
           HOME="$PWD/home" PI_OFFLINE=1 ./node_modules/.bin/pi --no-extensions \
-            -e "$PWD/node_modules/pi-nono/index.ts" --list-models >/dev/null
+            -e "$PWD/node_modules/pi-nono/index.ts" --help >pi-help.txt
+          grep -F -- '--sandbox-files' pi-help.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.NATIVE }}-npm
