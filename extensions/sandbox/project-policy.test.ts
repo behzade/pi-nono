@@ -8,6 +8,7 @@ import { DEFAULT_CONFIG, mergeGlobalConfig, normalizeConfig } from "./sandbox-co
 import {
 	accessPolicyAdditions,
 	activateProjectPolicy,
+	activateSessionPolicy,
 	activateStoredSessionPolicy,
 	addProjectAccess,
 	addSessionAccess,
@@ -181,8 +182,9 @@ test("invalid grants leave other project and session rights active", () => {
 		const right = { kind: "filesystem", access: "write", path, scope } as const;
 		stored.rights.push(right);
 		if (!error) continue;
-		for (const add of [addProjectAccess, addSessionAccess]) {
-			assert.throws(() => add(basePolicy(), [right], cwd, config), error);
+		// A temporary home can be under /tmp, where a new request is redundant.
+		for (const activate of [activateProjectPolicy, activateSessionPolicy]) {
+			assert.throws(() => activate({ version: 1, rights: [right] }, cwd, config), error);
 		}
 	}
 	saveProjectPolicy(cwd, stored);

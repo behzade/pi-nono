@@ -86,6 +86,10 @@ jobs:
             "../tarballs/$NATIVE-$version.tgz" \
             "../tarballs/pi-nono-$version.tgz" \
             @earendil-works/pi-coding-agent@0.84.2
+          # Node only strips TypeScript outside node_modules.
+          cp -R node_modules/pi-nono smoke
+          cp ../../extensions/sandbox/{test-setup,*.test}.ts smoke/
+          (cd smoke && PI_NONO_TEST_NATIVE=packaged node --import ./test-setup.ts --test *.test.ts)
           mkdir home
           HOME="$PWD/home" PI_OFFLINE=1 ./node_modules/.bin/pi --no-extensions \
             -e "$PWD/node_modules/pi-nono/index.ts" --list-models >/dev/null
