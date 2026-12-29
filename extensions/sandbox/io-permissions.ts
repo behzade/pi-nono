@@ -31,11 +31,16 @@ export function isMissingPath(error: unknown): boolean {
 		(error.code === "ENOENT" || error.code === "ENOTDIR");
 }
 
-export function canonicalize(path: string): string {
+export function canonicalize(path: string, parents?: Map<string, string>): string {
 	if (existsSync(path)) return realpathSync.native(path);
 	const parent = dirname(path);
 	if (parent === path) return resolve(path);
-	return resolve(canonicalize(parent), path.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
+	let resolved = parents?.get(parent);
+	if (!resolved) {
+		resolved = canonicalize(parent, parents);
+		parents?.set(parent, resolved);
+	}
+	return resolve(resolved, path.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
 }
 
 function expandPermissionPath(path: string, cwd: string): string {

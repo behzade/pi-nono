@@ -72,18 +72,21 @@ export function isDeniedByConfig(
 		...(access === "write" ? (config.filesystem?.denyWrite ?? []) : []),
 	];
 	const actual = canonicalize(path);
-	return rules.some((rule) => matchesRule(rule, path, actual, cwd));
+	// Most protected home files do not exist. Resolve their shared parents
+	// once per decision so later calls still see moved or retargeted paths.
+	const parents = new Map<string, string>();
+	return rules.some((rule) => matchesRule(rule, path, actual, cwd, parents));
 }
 
 export function matchesPathRule(rule: string, path: string, cwd: string): boolean {
 	return matchesRule(rule, path, canonicalize(path), cwd);
 }
 
-function matchesRule(rule: string, path: string, actual: string, cwd: string): boolean {
+function matchesRule(rule: string, path: string, actual: string, cwd: string, parents?: Map<string, string>): boolean {
 	if (rule.startsWith(":")) return false;
 	if (!containsGlob(rule)) {
-		return isInside(resolveLexicalPermissionPath(rule, cwd), path) ||
-			isInside(resolveRulePath(rule, cwd), actual);
+		const root = resolveLexicalPermissionPath(rule, cwd);
+		return isInside(root, path) || isInside(resolveRulePath(root, parents), actual);
 	}
 	const glob = expandDenyGlob(rule);
 	// A matched folder covers its children on both native backends.
@@ -94,9 +97,9 @@ function matchesRule(rule: string, path: string, actual: string, cwd: string): b
 	return matches(cwd, path) || matches(canonicalize(cwd), actual);
 }
 
-function resolveRulePath(rule: string, cwd: string): string {
+function resolveRulePath(root: string, parents?: Map<string, string>): string {
 	try {
-		return resolvePermissionPath(rule, cwd);
+		return canonicalize(root, parents);
 	} catch (error) {
 		if (
 			error &&
@@ -104,7 +107,7 @@ function resolveRulePath(rule: string, cwd: string): string {
 			"code" in error &&
 			(error.code === "EACCES" || error.code === "EPERM")
 		) {
-			return resolveLexicalPermissionPath(rule, cwd);
+			return root;
 		}
 		throw error;
 	}

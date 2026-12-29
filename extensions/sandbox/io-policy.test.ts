@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, unlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -79,6 +79,20 @@ test("a symlinked workspace git folder stays read-only", () => {
 		isBaseWriteAllowed(join(target, "hooks", "pre-commit"), DEFAULT_CONFIG, workspace),
 		false,
 	);
+});
+
+test("missing protected files follow their shared parent after a link changes", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-policy-"));
+	const alias = join(cwd, "settings");
+	for (const name of ["one", "two"]) mkdirSync(join(cwd, name));
+	const config = { filesystem: { denyWrite: ["settings/a", "settings/b"] } };
+	const denied = (dir: string) => isDeniedByConfig(join(cwd, dir, "b"), "write", config, cwd);
+	symlinkSync("one", alias);
+	assert(denied("one"));
+	unlinkSync(alias);
+	symlinkSync("two", alias);
+	assert(!denied("one"));
+	assert(denied("two"));
 });
 
 test("configured secret file rules cover top-level and nested paths", () => {

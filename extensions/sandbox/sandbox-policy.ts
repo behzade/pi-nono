@@ -203,7 +203,12 @@ function linkedTargets(config: NativeSandboxConfig, cwd: string, access: "read" 
 	const targets = new Map<string, SandboxFilesystemDeny["access"]>();
 	const cache = linkCaches.get(config) ?? {};
 	linkCaches.set(config, cache);
-	const rules = denyRules(config, canonicalize(cwd)).filter((rule) =>
+	// Literal paths and their targets were already checked by the file policy.
+	const { denyRead, denyWrite } = config.filesystem ?? {};
+	const rules = denyRules({ filesystem: {
+		denyRead: denyRead?.filter(containsGlob),
+		denyWrite: denyWrite?.filter(containsGlob),
+	} }, canonicalize(cwd)).filter((rule) =>
 		access === "write" || rule.access !== "write");
 	scanDenyGlobs(rules, (rule, path, source) => {
 		const target = resolveDenyLink(path, source);
